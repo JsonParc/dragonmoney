@@ -39,6 +39,17 @@ class Settings(BaseSettings):
     backup_keep: int = 8                      # snapshots kept in Drive
     backup_max_db_mb: int = 800               # above this, old news is archived to Drive and pruned
     prune_llm_cache_days: int | None = None   # server only: drop LLM response cache older than N days
+    # Korea Investment & Securities (KIS) broker: mock (virtual) and live accounts
+    kis_mock_app_key: str | None = None
+    kis_mock_app_secret: str | None = None
+    kis_mock_account: str | None = None
+    kis_live_app_key: str | None = None
+    kis_live_app_secret: str | None = None
+    kis_live_account: str | None = None
+    live_trading_enabled: bool = False        # master switch for real-money orders
+    live_max_order_usd: float | None = None
+    live_max_daily_buy_usd: float | None = None
+    live_max_daily_loss_usd: float | None = None
 
 
 @lru_cache

@@ -7,6 +7,11 @@ from stockbot.pipeline.deps import Deps
 
 
 def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, session_factory=None) -> Deps:
+    from stockbot.secrets_filter import install_log_filter, register_secret, secret_values
+
+    install_log_filter()
+    for v in secret_values(settings):
+        register_secret(v)
     from stockbot.broker.paper import PaperBroker
     from stockbot.data.fundamentals import FinnhubFundamentals, FundamentalsStore, YFinanceFundamentals
     from stockbot.data.news import FinnhubSource, GoogleNewsSource, NewsStore, RssSource, SecEdgarSource, load_feeds
