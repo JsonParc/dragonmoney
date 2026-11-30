@@ -47,6 +47,7 @@ export type Dashboard = {
 export type DebateValue = {
   n: number; changed: number; debate_better: number; vote_better: number;
   vote_avg_ret: number | null; debate_avg_ret: number | null;
+  equal_avg_ret?: number | null; equal_differs?: number;
 };
 export type DebateItem = {
   id: number; ticker: string; as_of: string; kind: string; direction: string | null; deadlock: boolean;

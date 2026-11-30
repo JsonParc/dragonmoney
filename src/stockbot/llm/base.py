@@ -22,6 +22,7 @@ class LLMResponse(BaseModel):
     output_tokens: int = 0
     cost_usd: float = 0.0
     cached: bool = False
+    meta: dict = {}  # provider response metadata (model actually served, id, fingerprint ...); never credentials
 
 
 class LLMClient(Protocol):

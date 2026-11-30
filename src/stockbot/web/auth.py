@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hmac
 import time
+from typing import Callable
 
 from fastapi import HTTPException, Request
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
@@ -9,33 +10,89 @@ from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 COOKIE = "stockbot_session"
 MAX_AGE = 7 * 24 * 3600
 MAX_FAILS = 5
-LOCK_SECONDS = 300
+LOCK_SECONDS = 300        # first lock: 5 minutes
+LOCK_MAX_SECONDS = 3600   # each lock in a row doubles, up to 1 hour
+SESSION_KEY = "session_version"
+
+
+def lock_seconds(streak: int, base: float = LOCK_SECONDS, cap: float = LOCK_MAX_SECONDS) -> float:
+    """Lock length for the `streak`-th lock in a row (0-based): 5m, 10m, 20m, 40m, 60m, 60m ..."""
+    return min(cap, base * 2 ** min(streak, 16))
+
+
+def session_version(session_factory) -> int:
+    from stockbot.models import RuntimeSetting
+
+    with session_factory() as s:
+        row = s.get(RuntimeSetting, SESSION_KEY)
+        return int((row.value or {}).get("v", 0)) if row else 0
+
+
+def bump_session_version(session_factory) -> int:
+    """Invalidate every web session issued so far ("log out everywhere")."""
+    from stockbot.models import RuntimeSetting
+
+    with session_factory() as s:
+        row = s.get(RuntimeSetting, SESSION_KEY)
+        v = (int((row.value or {}).get("v", 0)) if row else 0) + 1
+        s.merge(RuntimeSetting(key=SESSION_KEY, value={"v": v}))
+        s.commit()
+    return v
 
 
 class Auth:
-    def __init__(self, secret_key: str, password: str):
+    """Single-admin password login. Lockout is global (one admin), escalates while attacks continue,
+    alerts the owner, and can be cleared from Telegram (/unlockweb)."""
+
+    def __init__(self, secret_key: str, password: str, version_fn: Callable[[], int] = lambda: 0,
+                 on_lock: Callable[[float], None] | None = None, clock: Callable[[], float] = time.time):
         self._ser = URLSafeTimedSerializer(secret_key, salt="stockbot-web")
         self._password = password
+        self._version = version_fn
+        self._on_lock = on_lock
+        self._clock = clock
         self._fails = 0
+        self._streak = 0
         self._locked_until = 0.0
 
+    def locked_for(self) -> float:
+        return max(0.0, self._locked_until - self._clock())
+
+    def unlock(self) -> None:
+        self._fails, self._streak, self._locked_until = 0, 0, 0.0
+
     def login(self, password: str) -> str:
-        if time.time() < self._locked_until:
-            raise HTTPException(429, "로그인 시도가 너무 많습니다. 5분 뒤에 다시 시도하세요.")
-        if not hmac.compare_digest(password or "", self._password):
+        if self.locked_for() > 0:
+            raise HTTPException(429, f"로그인 시도가 너무 많습니다. {int(self.locked_for() // 60) + 1}분 뒤에 다시 시도하세요.")
+        if not hmac.compare_digest((password or "").encode("utf-8"), self._password.encode("utf-8")):
             self._fails += 1
             if self._fails >= MAX_FAILS:
-                self._locked_until = time.time() + LOCK_SECONDS
+                secs = lock_seconds(self._streak)
+                self._locked_until = self._clock() + secs
                 self._fails = 0
+                self._streak += 1
+                if self._on_lock:
+                    try:
+                        self._on_lock(secs)
+                    except Exception:  # noqa: BLE001 — an alert failure must not change the login result
+                        pass
             raise HTTPException(401, "비밀번호가 틀렸습니다.")
-        self._fails = 0
-        return self._ser.dumps({"u": "admin"})
+        self._fails, self._streak = 0, 0
+        return self._ser.dumps({"u": "admin", "v": self._version()})
 
     def require(self, request: Request) -> None:
         token = request.cookies.get(COOKIE)
         if not token:
             raise HTTPException(401, "로그인이 필요합니다.")
         try:
-            self._ser.loads(token, max_age=MAX_AGE)
+            data = self._ser.loads(token, max_age=MAX_AGE)
         except (BadSignature, SignatureExpired):
             raise HTTPException(401, "로그인이 필요합니다.")
+        if not isinstance(data, dict) or data.get("v", 0) != self._version():
+            raise HTTPException(401, "로그인이 필요합니다.")
+
+
+def is_https(request: Request) -> bool:
+    """Render terminates TLS and forwards plain HTTP with X-Forwarded-Proto. A spoofed header can only
+    make the cookie stricter (Secure), never weaker."""
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"

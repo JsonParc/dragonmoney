@@ -110,3 +110,22 @@ def test_first_direction_is_round0_vote_before_rebuttal():
 def test_first_direction_none_without_quorum():
     res = engine(scripted_router({s: [LLMError("down")] for s in SEAT_IDS})).run(ctx(), W1)
     assert res.first_direction is None
+
+
+def test_opinions_record_which_model_answered():
+    res = engine(scripted_router({s: [body("BUY")] for s in SEAT_IDS})).run(ctx(), W1)
+    o = res.rounds[0][0]
+    assert o.provider == "fake" and o.model == "fake-1"
+
+
+def test_failed_seat_has_no_model():
+    res = engine(scripted_router({s: [LLMError("down")] for s in SEAT_IDS})).run(ctx(), W1)
+    assert res.rounds[0][0].provider is None
+
+
+def test_result_records_prompt_and_config_version():
+    from stockbot.debate.prompts import prompt_version
+
+    res = engine(scripted_router({s: [body("BUY")] for s in SEAT_IDS})).run(ctx(), W1)
+    assert res.meta["prompt_version"] == prompt_version() and len(prompt_version()) == 12
+    assert res.meta["debate_config"]["max_rebuttal_rounds"] == 2 and res.meta["weights"] == W1

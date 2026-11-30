@@ -104,6 +104,9 @@ class Opinion(OpinionBody):
     team: Team
     round: int
     valid: bool = True
+    provider: str | None = None   # which provider/model actually answered (model drift tracking)
+    model: str | None = None
+    llm_meta: dict = {}
 
     @property
     def direction(self) -> Direction:

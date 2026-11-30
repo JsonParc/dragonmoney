@@ -8,7 +8,7 @@ from typing import Callable, Literal
 from pydantic import BaseModel
 
 from stockbot.config import DebateConfig
-from stockbot.debate.prompts import referee_prompt, seat_prompt
+from stockbot.debate.prompts import prompt_version, referee_prompt, seat_prompt
 from stockbot.debate.schema import (
     DIRECTION_OF,
     Action,
@@ -59,6 +59,7 @@ class DebateResult(BaseModel):
     referee_summary: str
     held: bool = False
     first_direction: Direction | None = None  # round-0 independent weighted vote, before any rebuttal
+    meta: dict = {}  # prompt version, debate config and seat weights in force (for later analysis)
 
 
 def _coerce(body: OpinionBody, held: bool) -> OpinionBody:
@@ -83,14 +84,15 @@ class DebateEngine:
     def _ask(self, seat: Seat, ctx: DebateContext, rnd: int, prior: list[Opinion]) -> Opinion:
         req = seat_prompt(seat, ctx, rnd, prior)
         try:
-            body, _ = complete_json(self.router, seat.seat_id, req, OpinionBody, self.now_fn())
+            body, resp = complete_json(self.router, seat.seat_id, req, OpinionBody, self.now_fn())
         except LLMError:
-            body = None
+            body, resp = None, None
+        who = {"provider": resp.provider, "model": resp.model, "llm_meta": resp.meta} if resp else {}
         if body is None:
             return Opinion(seat_id=seat.seat_id, team=seat.team, round=rnd, valid=False, action=Action.HOLD,
-                           confidence=0.0, rationale="응답 실패/형식 오류 (기권 처리)")
+                           confidence=0.0, rationale="응답 실패/형식 오류 (기권 처리)", **who)
         body = _coerce(body, ctx.holding is not None)
-        return Opinion(**body.model_dump(), seat_id=seat.seat_id, team=seat.team, round=rnd)
+        return Opinion(**body.model_dump(), seat_id=seat.seat_id, team=seat.team, round=rnd, **who)
 
     def _round(self, ctx: DebateContext, rnd: int, prior: list[Opinion]) -> list[Opinion]:
         with ThreadPoolExecutor(max_workers=len(self.seats)) as pool:
@@ -136,7 +138,9 @@ class DebateEngine:
                             shares=shares, resolved=resolved, deadlock=deadlock,
                             persuasion=detect_persuasion(rounds[0], final, direction), invalid_seats=invalid,
                             referee_summary=summary, held=ctx.holding is not None,
-                            first_direction=first_direction)
+                            first_direction=first_direction,
+                            meta={"prompt_version": prompt_version(), "debate_config": self.cfg.model_dump(),
+                                  "weights": dict(weights)})
 
 
 def save_result(session, result: DebateResult) -> int:

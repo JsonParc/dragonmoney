@@ -142,6 +142,7 @@ class DebateGradeRow(Base):
     as_of: Mapped[_date] = mapped_column(Date)
     ref_price: Mapped[float] = mapped_column(Float)
     first_direction: Mapped[str | None] = mapped_column(String, nullable=True)  # round-0 independent vote
+    equal_direction: Mapped[str | None] = mapped_column(String, nullable=True)  # final round, equal seat weights
     final_direction: Mapped[str | None] = mapped_column(String, nullable=True)  # None = no trade
     deadlock: Mapped[bool] = mapped_column(Boolean, default=False)
     seat_directions: Mapped[dict] = mapped_column(JSON, default=dict)

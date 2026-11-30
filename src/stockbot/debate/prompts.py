@@ -25,8 +25,20 @@ _RULES = """규칙:
 - 출력은 설명 없이 JSON 객체 하나만. 스키마:
 {schema}"""
 
+_REFEREE_SYSTEM = "너는 투자 토론의 심판이자 리스크 관리자다. 투표권은 없고 공정하게 요약한다."
 _HELD_ACTIONS = "ADD, HOLD, TRIM, SELL, SELL_REBUY, SWITCH"
 _NEW_ACTIONS = "BUY, HOLD"
+
+
+def prompt_version() -> str:
+    """Short hash of every prompt template, persona and card list: changes whenever the prompts do."""
+    import hashlib
+
+    from stockbot.debate.seats import DEFAULT_SEATS
+
+    parts = [_RULES, _HELD_ACTIONS, _NEW_ACTIONS, _schema(), vocabulary_text(), _REFEREE_SYSTEM]
+    parts += [f"{s.seat_id}|{s.role_ko}|{s.persona}" for s in DEFAULT_SEATS]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
 def _schema() -> str:
@@ -99,5 +111,4 @@ def referee_prompt(ctx: "DebateContext", final: list[Opinion], direction: str | 
     user = "\n".join(lines)
     if ctx.anonymize:
         user = _anon(user, ctx.ticker, ctx.as_of.isoformat())
-    return LLMRequest(system="너는 투자 토론의 심판이자 리스크 관리자다. 투표권은 없고 공정하게 요약한다.",
-                      user=user, max_tokens=400, want_json=False)
+    return LLMRequest(system=_REFEREE_SYSTEM, user=user, max_tokens=400, want_json=False)

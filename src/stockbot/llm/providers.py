@@ -39,8 +39,11 @@ class OpenAICompatClient:
         text = (r.choices[0].message.content or "") if r.choices else ""
         tin = getattr(r.usage, "prompt_tokens", 0) or 0
         tout = getattr(r.usage, "completion_tokens", 0) or 0
+        meta = {"id": getattr(r, "id", None), "model": getattr(r, "model", None),
+                "system_fingerprint": getattr(r, "system_fingerprint", None),
+                "finish_reason": r.choices[0].finish_reason if r.choices else None}
         return LLMResponse(text=text, provider=self.provider, model=self.model, input_tokens=tin,
-                           output_tokens=tout, cost_usd=cost(self.model, self.is_free, tin, tout))
+                           output_tokens=tout, cost_usd=cost(self.model, self.is_free, tin, tout), meta=meta)
 
 
 class AnthropicClient:
@@ -79,5 +82,6 @@ class AnthropicClient:
             raise LLMError("refusal")
         text = "".join(b.text for b in r.content if b.type == "text")
         tin, tout = r.usage.input_tokens, r.usage.output_tokens
+        meta = {"id": getattr(r, "id", None), "model": getattr(r, "model", None), "stop_reason": r.stop_reason}
         return LLMResponse(text=text, provider=self.provider, model=self.model, input_tokens=tin,
-                           output_tokens=tout, cost_usd=cost(self.model, False, tin, tout))
+                           output_tokens=tout, cost_usd=cost(self.model, False, tin, tout), meta=meta)

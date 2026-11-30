@@ -45,7 +45,7 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
     notifier = (TelegramNotifier(settings.telegram_token, settings.telegram_chat_ids)
                 if settings.telegram_token and settings.telegram_chat_ids else ConsoleNotifier())
     seats = [s.seat_id for s in DEFAULT_SEATS]
-    return Deps(
+    deps = Deps(
         session_factory=session_factory, settings=settings, prices=PriceStore(session_factory, YFinanceFetcher()),
         news=NewsStore(session_factory), news_sources=sources, scorer=get_scorer(),
         verifier=NewsVerifier(session_factory), engine=DebateEngine(DEFAULT_SEATS, router, runtime_cfg.debate),
@@ -56,3 +56,17 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
         fundamentals=FundamentalsStore(session_factory, ([FinnhubFundamentals(settings.finnhub_key)]
                                                          if settings.finnhub_key else []) + [YFinanceFundamentals()]),
     )
+    deps.backup = build_backup(deps, settings)
+    return deps
+
+
+def build_backup(deps, settings: Settings):
+    from stockbot.backup.drive import DriveClient
+    from stockbot.backup.service import BackupService
+
+    drive = (DriveClient(settings.gdrive_client_id, settings.gdrive_client_secret, settings.gdrive_refresh_token)
+             if settings.gdrive_client_id and settings.gdrive_client_secret and settings.gdrive_refresh_token else None)
+    docs = deps.notifier if hasattr(deps.notifier, "send_document") else None
+    return BackupService(deps, drive=drive, docs=docs, work_dir=settings.data_dir / "backup_tmp",
+                         keep=settings.backup_keep, prune_llm_days=settings.prune_llm_cache_days,
+                         max_db_bytes=settings.backup_max_db_mb * 1024 * 1024)

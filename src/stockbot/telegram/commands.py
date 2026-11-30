@@ -20,7 +20,8 @@ HELP = """명령어
 /status 상태  /report 오늘 보고서  /positions 보유  /pending 승인 대기
 /auto on|off 자동 모드 (on은 PIN)  /pause 일시정지  /stop 긴급 정지  /resume 재개 (PIN)
 /mode paper|real 브로커 전환 (PIN)  /budget 금액 투입금 한도 (PIN)  /liquidate 전량 매도 (PIN)
-/cost 이번 달 AI 비용  /ask 질문 (또는 그냥 질문을 보내세요)"""
+/cost 이번 달 AI 비용  /perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
+/backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)"""
 
 
 BOT_COMMANDS: list[tuple[str, str]] = [
@@ -36,6 +37,11 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("mode", "모의/실전 전환 (PIN)"),
     ("liquidate", "전량 매도 (PIN)"),
     ("cost", "이번 달 AI 비용"),
+    ("perf", "수익률 요약"),
+    ("backup", "지금 백업"),
+    ("backupstatus", "백업 상태"),
+    ("unlockweb", "웹 로그인 잠금 해제 (PIN)"),
+    ("logoutall", "모든 웹 로그인 끊기 (PIN)"),
     ("ask", "봇에게 질문"),
     ("id", "이 채팅의 ID 확인"),
     ("help", "명령어 목록"),
@@ -54,32 +60,46 @@ def check_pin(settings, pin: str | None) -> bool:
 
 
 PIN_MAX_FAILS = 5
-PIN_LOCK = timedelta(minutes=5)
+PIN_LOCK = timedelta(minutes=5)       # first lock; each lock in a row doubles
+PIN_LOCK_MAX = timedelta(hours=1)
 
 
 class PinGuard:
-    """Shared PIN attempt limiter for web + Telegram."""
+    """Shared PIN attempt limiter for web + Telegram. Locks escalate and alert the owner."""
 
-    def __init__(self):
+    def __init__(self, on_lock=None):
         self.fails = 0
+        self.streak = 0
         self.locked_until: datetime | None = None
+        self.on_lock = on_lock
 
     def check(self, settings, pin: str | None, now: datetime) -> str:
         if self.locked_until and now < self.locked_until:
             return "locked"
         if check_pin(settings, pin):
-            self.fails = 0
+            self.fails, self.streak = 0, 0
             return "ok"
         self.fails += 1
         if self.fails >= PIN_MAX_FAILS:
-            self.fails, self.locked_until = 0, now + PIN_LOCK
+            lock = min(PIN_LOCK_MAX, PIN_LOCK * 2 ** min(self.streak, 16))
+            self.fails, self.locked_until = 0, now + lock
+            self.streak += 1
+            if self.on_lock:
+                try:
+                    self.on_lock(lock)
+                except Exception:  # noqa: BLE001
+                    pass
         return "wrong"
 
 
 def pin_guard(deps) -> PinGuard:
     g = getattr(deps, "_pin_guard", None)
     if g is None:
-        g = PinGuard()
+        def alert(lock: timedelta) -> None:
+            deps.notifier.send(f"🔐 PIN이 5번 틀려 {int(lock.total_seconds() // 60)}분 잠갔습니다. "
+                               "본인이 아니라면 웹 비밀번호와 텔레그램 계정을 확인하세요.")
+
+        g = PinGuard(on_lock=alert)
         deps._pin_guard = g
     return g
 
@@ -255,6 +275,23 @@ class CommandService:
             return self._ask_pin(chat_id, "budget", str(amount), now)
         if cmd == "/liquidate":
             return self._ask_pin(chat_id, "liquidate", "", now)
+        if cmd == "/perf":
+            from stockbot.report.perf import perf_text
+
+            return Reply(perf_text(self.d))
+        if cmd in ("/backup", "/backupstatus"):
+            b = getattr(self.d, "backup", None)
+            if b is None:
+                return Reply("백업 기능이 설정되지 않았습니다.")
+            if cmd == "/backupstatus":
+                return Reply(b.status_text())
+            res = b.run(now, "수동")
+            return Reply(f"백업 완료: {res.name} ({res.size / 1024 / 1024:.1f}MB, "
+                         f"{'구글 드라이브' if res.where == 'drive' else '텔레그램'})" if res.ok else f"백업 실패: {res.error}")
+        if cmd == "/unlockweb":
+            return self._ask_pin(chat_id, "unlockweb", "", now)
+        if cmd == "/logoutall":
+            return self._ask_pin(chat_id, "logoutall", "", now)
         if cmd == "/ask":
             return self._ask(arg, now) if arg else Reply("사용법: /ask 질문")
         return Reply("알 수 없는 명령입니다.\n" + HELP)
@@ -275,6 +312,17 @@ class CommandService:
         if action == "budget":
             set_budget(self.d, float(arg))
             return Reply(f"투입금 한도를 ${float(arg):,.0f}로 바꿨습니다.")
+        if action == "unlockweb":
+            auth = getattr(self.d, "web_auth", None)
+            if auth is None:
+                return Reply("웹 관리페이지가 실행 중이 아닙니다.")
+            auth.unlock()
+            return Reply("웹 로그인 잠금을 풀었습니다.")
+        if action == "logoutall":
+            from stockbot.web.auth import bump_session_version
+
+            bump_session_version(self.d.session_factory)
+            return Reply("모든 웹 로그인을 끊었습니다. 다시 로그인해야 합니다. 비밀번호가 새었다면 STOCKBOT_WEB_PASSWORD도 바꾸세요.")
         if action == "liquidate":
             self._liq_ok[chat_id] = now
             return Reply("정말 전량 매도할까요?", buttons=[("예", "liquidate:yes"), ("아니오", "liquidate:no")])

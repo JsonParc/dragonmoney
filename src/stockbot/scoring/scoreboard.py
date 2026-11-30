@@ -10,6 +10,7 @@ from sqlalchemy import select
 from stockbot.config import DebateConfig
 from stockbot.debate.engine import DebateResult
 from stockbot.debate.schema import DIRECTION_OF, Direction
+from stockbot.debate.tally import direction_vote
 from stockbot.market_calendar import add_trading_days, trading_days_between
 from stockbot.models import DebateGradeRow, DecisionRow, ScoreEvent, SeatScore
 
@@ -87,12 +88,15 @@ class Scoreboard:
         # a deadlock is only penalised at grading time, and only if not trading turned out wrong
         deltas = [(seat, -self.cfg.invalid_penalty, "invalid") for seat in result.invalid_seats]
         final_dirs = {o.seat_id: DIRECTION_OF[o.action].value for o in result.rounds[-1] if o.valid}
+        # control group, free: the same final opinions counted with equal weights (do learned weights help?)
+        equal, _ = direction_vote(result.rounds[-1], {}) if final_dirs else (None, None)
         with self._sf() as s:
             self._apply(s, debate_id, deltas)
             if final_dirs:
                 s.add(DebateGradeRow(debate_id=debate_id, ticker=result.ticker, as_of=result.as_of, ref_price=ref_price,
                                      first_direction=result.first_direction.value if result.first_direction else None,
                                      final_direction=result.direction.value if result.direction else None,
+                                     equal_direction=equal.value if equal else None,
                                      deadlock=result.deadlock, seat_directions=final_dirs, graded=False))
             decision_id = None
             if result.direction is not None:
@@ -203,7 +207,9 @@ class Scoreboard:
                 "debate_better": sum(1 for v, d in changed if d > v),
                 "vote_better": sum(1 for v, d in changed if v > d),
                 "vote_avg_ret": sum(v for v, _, _ in pairs) / n if n else None,
-                "debate_avg_ret": sum(d for _, d, _ in pairs) / n if n else None}
+                "debate_avg_ret": sum(d for _, d, _ in pairs) / n if n else None,
+                "equal_avg_ret": sum(realized(r.equal_direction, r.ret) for _, _, r in pairs) / n if n else None,
+                "equal_differs": sum(1 for _, _, r in pairs if r.equal_direction != r.final_direction)}
 
     def summary_text(self) -> str:
         w = self.weights()

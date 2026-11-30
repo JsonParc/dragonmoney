@@ -12,7 +12,7 @@ from stockbot.config import RuntimeConfig
 from stockbot.state_file import export_state, import_state
 from stockbot.telegram.commands import decide_approval, pin_guard, set_broker_mode
 from stockbot.web import views
-from stockbot.web.auth import COOKIE, MAX_AGE, Auth
+from stockbot.web.auth import COOKIE, MAX_AGE, Auth, is_https
 
 
 class LoginBody(BaseModel):
@@ -53,9 +53,9 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
     need = Depends(auth.require)
 
     @r.post("/login")
-    def login(body: LoginBody, response: Response):
+    def login(body: LoginBody, request: Request, response: Response):
         token = auth.login(body.password)
-        response.set_cookie(COOKIE, token, max_age=MAX_AGE, httponly=True, samesite="lax")
+        response.set_cookie(COOKIE, token, max_age=MAX_AGE, httponly=True, samesite="lax", secure=is_https(request))
         return {"ok": True}
 
     @r.post("/logout")

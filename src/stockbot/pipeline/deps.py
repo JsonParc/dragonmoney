@@ -28,6 +28,7 @@ class Deps:
     universe: list[str] = field(default_factory=list)
     chart_dir: Path = Path("data/charts")
     render_charts: bool = True
+    backup: Any = None     # BackupService
     router: Any = None     # LLMRouter (reports / Q&A)
     fundamentals: Any = None  # FundamentalsStore
 

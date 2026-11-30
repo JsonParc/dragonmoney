@@ -7,14 +7,21 @@ from typing import Callable
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 
-from stockbot.web.auth import Auth
+from stockbot.web.auth import Auth, session_version
 from stockbot.web.routes import build_router
 
 
 def create_app(deps, settings, static_dir: Path | None = None,
                now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> FastAPI:
     app = FastAPI(title="JsonParc Stock Bot", docs_url=None, redoc_url=None, openapi_url=None)
-    auth = Auth(settings.secret_key, settings.web_password)
+    sf = deps.session_factory
+
+    def on_lock(secs: float) -> None:
+        deps.notifier.send(f"🔐 웹 로그인 비밀번호가 5번 틀려 {int(secs // 60)}분 잠갔습니다. 본인이 아니라면 누군가 시도 중입니다.\n"
+                           "잠금 해제: /unlockweb · 모든 로그인 끊기: /logoutall (둘 다 PIN)")
+
+    auth = Auth(settings.secret_key, settings.web_password, version_fn=lambda: session_version(sf), on_lock=on_lock)
+    deps.web_auth = auth  # Telegram /unlockweb
     app.include_router(build_router(deps, settings, auth, now_fn))
 
     @app.get("/healthz")

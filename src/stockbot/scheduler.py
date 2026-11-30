@@ -108,6 +108,13 @@ def start_scheduler(deps, cycle, watcher):
                               id=f"{j.name}:{j.run_at.isoformat()}", replace_existing=True, misfire_grace_time=3600)
 
     sched.add_job(plan_today, "cron", hour=0, minute=5, id="plan_today", replace_existing=True)
+    if getattr(deps, "backup", None) is not None:
+        # Sunday 04:00 KST: markets closed in both Seoul and New York
+        sched.add_job(guarded("weekly_backup", lambda: deps.backup.weekly(datetime.now(timezone.utc))), "cron",
+                      day_of_week="sun", hour=4, minute=0, id="weekly_backup", replace_existing=True,
+                      misfire_grace_time=6 * 3600, coalesce=True)
+        sched.add_job(guarded("maintenance", lambda: deps.backup.maintenance(datetime.now(timezone.utc))), "cron",
+                      hour=0, minute=20, id="maintenance", replace_existing=True, misfire_grace_time=3600)
     minutes = deps.runtime().news_poll_minutes
     sched.add_job(guarded("news_poll", lambda: watcher.poll(datetime.now(timezone.utc))), "interval",
                   minutes=minutes, id="news_poll", replace_existing=True, max_instances=1, coalesce=True)

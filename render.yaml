@@ -2,9 +2,13 @@ services:
   - type: web
     name: dragonmoney
     runtime: docker
-    plan: free
+    plan: starter          # always on (free instances sleep after 15 min, which stops the scheduler)
     region: singapore
     healthCheckPath: /healthz
+    disk:                  # persistent: the DB (paper account, debates, scores) survives restarts and deploys
+      name: stockbot-data
+      mountPath: /app/data
+      sizeGB: 2
     autoDeployTrigger: commit
     envVars:
       - key: STOCKBOT_WEB_PASSWORD
@@ -23,3 +27,11 @@ services:
         sync: false
       - key: STOCKBOT_GROQ_KEY
         sync: false
+      - key: STOCKBOT_GDRIVE_CLIENT_ID
+        sync: false
+      - key: STOCKBOT_GDRIVE_CLIENT_SECRET
+        sync: false
+      - key: STOCKBOT_GDRIVE_REFRESH_TOKEN
+        sync: false
+      - key: STOCKBOT_PRUNE_LLM_CACHE_DAYS
+        value: "30"

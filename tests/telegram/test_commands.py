@@ -180,3 +180,78 @@ def test_register_commands_sets_bot_menu():
     assert path == "/botTOKEN/setMyCommands" and payload["scope"] == {"type": "all_private_chats"}
     assert {"status", "pending", "auto", "stop", "id"} <= set(names) and len(names) == len(BOT_COMMANDS)
     assert all(c["command"].islower() and len(c["command"]) <= 32 for c in payload["commands"])
+
+
+def test_perf_without_history(svc):
+    assert "아직" in svc.handle_text(111, "/perf", T).text
+
+
+def test_perf_summary(svc, deps):
+    from datetime import date, timedelta as td
+
+    from stockbot.models import EquitySnapshot
+
+    with deps.session_factory() as s:
+        for k in range(30):
+            s.add(EquitySnapshot(date=date(2024, 4, 1) + td(days=k), equity=10_000 + 20 * k - (300 if k == 10 else 0),
+                                 cash=1000, spy_close=500 + k))
+        s.commit()
+    text = svc.handle_text(111, "/perf", T).text
+    assert "수익률" in text and "+5.8%" in text and "SPY" in text and "최대 낙폭" in text and "1주" in text
+
+
+def test_unlockweb_needs_pin(svc, deps):
+    from stockbot.web.auth import Auth
+
+    deps.web_auth = Auth("k", "pw")
+    for _ in range(5):
+        with pytest.raises(Exception):
+            deps.web_auth.login("x")
+    assert deps.web_auth.locked_for() > 0
+    assert "PIN" in svc.handle_text(111, "/unlockweb", T).text
+    assert "풀었" in svc.handle_text(111, "1234", T).text
+    assert deps.web_auth.locked_for() == 0
+
+
+def test_logoutall_bumps_session_version(svc, deps):
+    from stockbot.web.auth import session_version
+
+    assert "PIN" in svc.handle_text(111, "/logoutall", T).text
+    svc.handle_text(111, "1234", T)
+    assert session_version(deps.session_factory) == 1
+
+
+def test_backup_commands(svc, deps, tmp_path):
+    from stockbot.backup.service import BackupService
+
+    class Docs:
+        sent = []
+
+        def send_document(self, path, caption):
+            self.sent.append(path.name)
+
+    deps.backup = BackupService(deps, docs=Docs(), work_dir=tmp_path)
+    assert "백업 완료" in svc.handle_text(111, "/backup", T).text
+    assert "마지막 성공" in svc.handle_text(111, "/backupstatus", T).text
+
+
+def test_telegram_send_document(tmp_path):
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(200, json={"ok": True})
+
+    f = tmp_path / "snap.db.gz"
+    f.write_bytes(b"data")
+    TelegramNotifier("tok", [1, 2], client=httpx.Client(transport=httpx.MockTransport(handler))).send_document(f, "c")
+    assert len(seen) == 2 and b"snap.db.gz" in seen[0].content
+
+
+def test_telegram_send_document_raises_when_all_fail(tmp_path):
+    f = tmp_path / "snap.db.gz"
+    f.write_bytes(b"data")
+    n = TelegramNotifier("tok", [1], client=httpx.Client(transport=httpx.MockTransport(
+        lambda req: httpx.Response(400, json={"ok": False}))))
+    with pytest.raises(RuntimeError):
+        n.send_document(f, "c")

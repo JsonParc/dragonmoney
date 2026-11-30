@@ -41,6 +41,19 @@ class TelegramNotifier:
         for cid in self.chat_ids:
             self.send_to(cid, text, buttons)
 
+    def send_document(self, path, caption: str = "") -> None:
+        """Upload a file (backup fallback when Google Drive is not set up). Raises if every chat failed."""
+        errors = []
+        for cid in self.chat_ids:
+            with open(path, "rb") as f:
+                r = self.client.post(API.format(token=self.token, method="sendDocument"),
+                                     data={"chat_id": str(cid), "caption": caption[:1024]},
+                                     files={"document": (path.name, f, "application/gzip")}, timeout=300)
+            if r.status_code != 200 or not (r.json() if r.content else {}).get("ok"):
+                errors.append(f"{cid}: {r.status_code}")
+        if errors and len(errors) == len(self.chat_ids):
+            raise RuntimeError("텔레그램 파일 전송 실패 (" + ", ".join(errors) + ")")
+
 
 def register_commands(token: str, client: httpx.Client | None = None) -> bool:
     """Publish the command menu for private chats only, so a shared bot's channel use is unaffected."""

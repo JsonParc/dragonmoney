@@ -19,6 +19,9 @@ function DebateValuePanel({ v }: { v: DebateValue }) {
             <div className="row"><span>채점된 토론</span><span className="num">{v.n}건 · 반박으로 결론이 바뀐 토론 {v.changed}건</span></div>
             <div className="row"><span>1라운드 독립 투표대로 했다면</span><span className={`num ${tone(v.vote_avg_ret)}`}>평균 {pct(v.vote_avg_ret ?? 0)}</span></div>
             <div className="row"><span>반박 후 최종 결론</span><span className={`num ${tone(v.debate_avg_ret)}`}>평균 {pct(v.debate_avg_ret ?? 0)}</span></div>
+            {v.equal_avg_ret != null && (
+              <div className="row"><span>같은 가중치로 셌다면</span><span className={`num ${tone(v.equal_avg_ret)}`}>평균 {pct(v.equal_avg_ret)} · 결론 달라짐 {v.equal_differs ?? 0}건</span></div>
+            )}
             {v.changed > 0 && (
               <div className="row"><span>결론이 바뀐 토론</span><span className="num">토론이 나음 {v.debate_better} · 투표가 나음 {v.vote_better}</span></div>
             )}

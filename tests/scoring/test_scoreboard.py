@@ -166,7 +166,8 @@ def test_debate_value_compares_first_vote_with_final(board):
 
 def test_debate_value_empty(board):
     assert board.debate_value() == {"n": 0, "changed": 0, "debate_better": 0, "vote_better": 0,
-                                    "vote_avg_ret": None, "debate_avg_ret": None}
+                                    "vote_avg_ret": None, "debate_avg_ret": None, "equal_avg_ret": None,
+                                    "equal_differs": 0}
 
 
 def test_summary_text(board):
@@ -220,3 +221,16 @@ def test_grading_skips_rows_with_missing_prices(board):
         return 103.0
 
     assert board.grade_due(date(2024, 6, 10), close) == [did]  # GONE retried later, OK still graded
+
+
+def test_equal_weight_control_recorded(board, session_factory):
+    board.record_debate(1, persuaded_result(), 100)
+    with session_factory() as s:
+        assert s.query(DebateGradeRow).one().equal_direction == "buy_side"
+
+
+def test_debate_value_includes_equal_weight_control(board):
+    board.record_debate(1, persuaded_result(), 100)
+    board.grade_due(date(2024, 6, 10), close_on=lambda t, d: 103.0)
+    v = board.debate_value()
+    assert v["equal_avg_ret"] == pytest.approx(0.03) and v["equal_differs"] == 0

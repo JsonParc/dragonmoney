@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     groq_vision_model: str | None = None
     openai_model: str | None = None
     anthropic_model: str | None = None
+    # off-server backup to the owner's Google Drive (python -m stockbot --drive-auth gives the refresh token)
+    gdrive_client_id: str | None = None
+    gdrive_client_secret: str | None = None
+    gdrive_refresh_token: str | None = None
+    backup_keep: int = 8                      # snapshots kept in Drive
+    backup_max_db_mb: int = 800               # above this, old news is archived to Drive and pruned
+    prune_llm_cache_days: int | None = None   # server only: drop LLM response cache older than N days
 
 
 @lru_cache
