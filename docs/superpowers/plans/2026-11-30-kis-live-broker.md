@@ -32,6 +32,26 @@
 4. Share-class tickers (`BRK.B`, `BF-B`) or a ticker missing from the exchange map — expected: order refused with a clear reason and one alert, nothing sent. Test in Task 3.
 5. Sub-dollar prices — expected: 4-decimal limit prices; ≥ $1 two decimals. Test in Task 5.
 
+## Additional failure cases (user-requested, 2026-11-30)
+
+Broker data is the final truth for holdings and open orders; no new trade before a successful sync.
+
+| Case | Expected | Owning task / test |
+|---|---|---|
+| Order accepted but response lost | never re-sent before ccnl/nccs reconciliation | Task 5 `test_timeout_marks_unknown_and_never_resends` |
+| Two bot processes on the same DB | only the lease holder may send live orders | Task 7 `test_second_instance_cannot_trade_live` |
+| Another process / the KIS app trades the account (orders today not in our DB) | pause new buys + one alert | Task 7 `test_foreign_order_pauses_buys` |
+| Telegram update delivered twice | handled once | Task 8 `test_duplicate_telegram_update_handled_once` |
+| Balance / cash query fails | raise, never `{}` / `0`; no trade; no stale cache served | Task 4 `test_balance_failure_raises_not_zero` |
+| Price moves between the cash/limit check and the send | limits and cash re-checked with the final limit price right before the POST | Task 7 `test_limits_rechecked_at_send_price` |
+| Restored from an old Drive backup (KIS holds shares the DB does not know) | unknown holdings ⇒ pause new buys + alert; old `kis_check_ok` (> 24 h) closes the gate | Task 7 `test_restored_old_backup_blocks_buys` |
+| Runtime settings row missing/reset after restart | defaults to paper mode, gate closed | Task 7 `test_missing_runtime_defaults_to_paper` |
+| Extra fill arrives while a cancel is pending | final filled qty taken from ccnl after the cancel resolves | Task 5 `test_fill_during_cancel_counts` |
+| Live key used with the mock environment (or vice versa) | the client never leaves its bound URL; KIS auth error ⇒ pause + alert | Task 2 `test_env_bound_base_url`, Task 7 `test_auth_error_pauses_and_alerts` |
+| 1-share round-trip command | goes through `SwitchingBroker` (gate + hard limits + risk); sells only the filled qty | Task 8 `test_roundtrip_respects_limits`, `test_roundtrip_sells_only_filled_qty` |
+
+Tasks 5, 6 and 7 get an extra independent review focused on duplicate-order prevention, state recovery and the live lock.
+
 ---
 
 ### Task 1: Settings and secret hygiene
@@ -140,6 +160,7 @@
   - `test_missing_field_is_schema_error`: quote body without `last` → `KisSchemaError` (Review Focus 2).
   - `test_check_success_records_kv`: `check(now).ok` and `get_kv(s, "kis_check_ok")["env"] == "kis_mock"`.
   - `test_check_failure_reports_without_secrets`: fake auth failure → `ok is False`, the app key string not in any `lines`.
+  - `test_balance_failure_raises_not_zero`: warm cache, advance clock past 30 s, balance endpoint fails → `positions()` and `cash()` raise `KisError` (no `{}`, no `0`, no stale cached value).
 - [ ] **Step 2: Run** — Expected: FAIL.
 - [ ] **Step 3: Implement** `kis_parse.py` and the read half of `kis.py`.
 - [ ] **Step 4: Run** — Expected: PASS.
@@ -155,7 +176,7 @@
 - Consumes: `orders_store.row_from_intent`, `OrderRow`, `risk.guards.FillRecord`, `risk.rules.OrderIntent`, `market_calendar.is_market_open`.
 - Produces:
   - `limit_price(side: str, last: float) -> float` (rounding per Global Constraints).
-  - `KisBroker.place(intent: OrderIntent, now: datetime) -> OrderResult`: idempotency claim on `OrderRow.idempotency_key` (existing row ⇒ return its result, send nothing); refuses when market closed (`deferred`), when the ticker has an `unknown` row (`rejected`, guard `KIS_UNKNOWN_PENDING`), or when `kis_symbol`/`order_exchange` is None (`rejected`, guard `KIS_NO_SYMBOL`, one alert). Commits `status="sending"` with `limit_price` **before** the POST; on success stores `OrderRow.message = "ODNO=<odno>"` and `status="open"`; `KisTimeout` ⇒ `status="unknown"`; `KisApiError` ⇒ `rejected` with KIS `msg1` (redacted).
+  - `KisBroker.place(intent: OrderIntent, now: datetime, pre_send_check: Callable[[OrderIntent, float], str | None] | None = None) -> OrderResult`: fetches a fresh quote, computes `limit_price`, calls `pre_send_check(intent, price)` right before the POST (a returned string ⇒ `rejected` with that reason, nothing sent); idempotency claim on `OrderRow.idempotency_key` (existing row ⇒ return its result, send nothing); refuses when market closed (`deferred`), when the ticker has an `unknown` row (`rejected`, guard `KIS_UNKNOWN_PENDING`), or when `kis_symbol`/`order_exchange` is None (`rejected`, guard `KIS_NO_SYMBOL`, one alert). Commits `status="sending"` with `limit_price` **before** the POST; on success stores `OrderRow.message = "ODNO=<odno>"` and `status="open"`; `KisTimeout` ⇒ `status="unknown"`; `KisApiError` ⇒ `rejected` with KIS `msg1` (redacted).
   - `KisBroker.process_open_orders(now: datetime, allow_buys: bool = True) -> list[OrderResult]`: one `inquire-ccnl` (`TTTS3035R`, all-inclusive params, today's US session date range) → match `odno` to `open` rows, record fills (`fill_qty`, `fill_price`, `filled_at`, `status="filled"` when `nccs_qty == 0`); `open` rows past `expires_at` ⇒ cancel POST (`TTTT1004U`, `ORGN_ODNO`, `RVSE_CNCL_DVSN_CD="02"`, `OVRS_ORD_UNPR="0"`), status `cancelling` → `expired` once ccnl shows no remainder; `unknown` rows ⇒ matched by (ticker, side, qty, `ord_tmd` ≥ sent time) → adopt odno; still unmatched after the session closed ⇒ `rejected`, message `미접수 확인`, one alert.
   - `KisBroker.mark_interrupted() -> int`: at startup, every `sending` row of this broker ⇒ `unknown`.
   - `KisBroker.fills_since(since) -> list[FillRecord]`, `KisBroker.realized_pnls() -> list[float]` (sell fill price − position avg price captured at send time, stored on the row) — both read `OrderRow` where `broker == self.name`.
@@ -169,6 +190,8 @@
   - `test_unknown_unmatched_after_close_is_rejected_with_alert`.
   - `test_interrupted_sending_becomes_unknown_on_startup`: row `sending` in DB → `mark_interrupted() == 1`, row `unknown` (Review Focus 1).
   - `test_partial_fill_then_expiry_cancels_remainder`: ccnl shows 1 of 3 filled; `now > expires_at` → cancel POST with that odno; after ccnl shows remaining 0 → `expired`, `fill_qty == 1`; `fills_since` lists qty 1 (Review Focus 3).
+  - `test_fill_during_cancel_counts`: cancel sent with 1 of 3 filled; next ccnl shows 2 filled, 0 remaining → `expired` with `fill_qty == 2`.
+  - `test_pre_send_check_can_refuse`: `place(intent, now, pre_send_check=lambda i, price: "too big")` → `rejected`, 0 POSTs.
   - `test_market_closed_defers_without_sending`.
   - `test_no_symbol_rejected_and_alerted_once`: `BRK.B` twice → 0 POSTs, 1 alert (Review Focus 4).
   - `test_api_error_message_is_redacted`: fake error `msg1` containing the app key → row message contains `***`.
@@ -224,7 +247,10 @@
   - Startup (`catch_up`) and `pre_open` in real mode: `live.mark_interrupted()`, sync positions/cash/ccnl, `live.check(now)`, `gate.mark_synced()`; any `KisError` ⇒ `set_paused(deps, True, "실전 연결 오류")` + alert. `pre_open` also runs `daily_loss_guard`.
   - Any `KisAuthError`/`KisSchemaError` raised inside `SwitchingBroker` ⇒ pause + alert (redacted), result `rejected`. Three consecutive `KisError`s ⇒ pause + alert.
   - Real mode, buys: refused with `guard="KIS_CASH"` when `qty × limit price > live.cash()` (spendable = min(KIS USD cash, runtime `budget_usd`, hard limits); the budget part is already enforced by the existing risk rules).
-  - Real mode, `positions()` returns only tickers the bot itself bought (a `filled` buy row with `broker == "kis_live"`); other holdings are left alone. Startup sync sends one alert listing holdings the bot does not own.
+  - Real mode, `positions()` returns only tickers the bot itself bought (a `filled` buy row with `broker == "kis_live"`); other holdings are never traded.
+  - Foreign state ⇒ pause new buys (`set_paused`, reason `실계좌에 봇이 모르는 보유/주문`) + one alert listing them: KIS holdings not owned by the bot and not acknowledged, or KIS orders today whose odno is not in our DB. `/resume` (PIN) stores the current unknown tickers in `set_kv("kis_ack_unknown", [...])`; acknowledged tickers stay untouched and no longer pause.
+  - Hard limits and KIS cash are checked inside `pre_send_check` with the final limit price (not before the quote).
+  - Instance lease: `set_kv("live_lease", {"id": <uuid per process>, "at": iso})` refreshed every sync; a process whose id is not the holder of a lease fresher than 10 minutes gets `LIVE_LOCKED` (reason `다른 인스턴스가 실전 주문 중`). The lease is taken at startup sync only if absent or stale.
 - [ ] **Step 1: Write the failing tests**
   - `test_paper_mode_uses_paper_broker`.
   - `test_real_mode_closed_gate_rejects_without_sending`: fake KIS saw 0 order POSTs.
@@ -235,7 +261,12 @@
   - `test_restart_with_real_mode_does_not_trade_before_sync`: new `SwitchingBroker` with mode real → `place` rejected `LIVE_LOCKED` (reason "동기화"); after startup sync → allowed.
   - `test_pause_survives_restart`: paused set, rebuild deps on the same DB → still paused.
   - `test_buy_above_kis_cash_refused`: KIS cash $50, buy 1 × $80 → guard `KIS_CASH`, 0 POSTs.
-  - `test_manual_holdings_hidden_and_alerted`: KIS holds `AAPL` (bot bought) and `TSLA` (user bought in the app) → `positions()` has only `AAPL`; startup sync alert mentions `TSLA` once.
+  - `test_manual_holdings_hidden_and_alerted`: KIS holds `AAPL` (bot bought) and `TSLA` (user bought in the app) → `positions()` has only `AAPL`; buys paused; alert mentions `TSLA` once; after `/resume` + PIN no pause on the next sync.
+  - `test_foreign_order_pauses_buys`: today's ccnl contains an odno not in our DB → paused, alert.
+  - `test_restored_old_backup_blocks_buys`: DB lacks the bot's last filled buy (restored backup) and `kis_check_ok` is 3 days old → gate closed; after sync the holding is unknown → buys paused.
+  - `test_second_instance_cannot_trade_live`: two `SwitchingBroker`s on one DB, first syncs → second's `place` gets `LIVE_LOCKED`.
+  - `test_limits_rechecked_at_send_price`: gate open, quote $90 when staged, $120 at send with max order $100 → `HARD_LIMIT`, 0 POSTs.
+  - `test_missing_runtime_defaults_to_paper`: delete the runtime settings row → `active()` is paper, `place` goes to paper.
   - Telegram: `test_mode_real_refused_without_env_flag`, `test_mode_real_refused_without_fresh_check`, `test_mode_real_allowed_with_pin_when_all_met`.
 - [ ] **Step 2: Run** — Expected: FAIL.
 - [ ] **Step 3: Implement.**
@@ -250,11 +281,15 @@
 
 **Interfaces:**
 - Consumes: everything above.
-- Produces: `kis_status_lines(deps, now) -> list[str]` (env flag, mode, last check age, gate reasons, hard limits) appended to `/status`; `roundtrip(broker: KisBroker, ticker: str, now_fn, wait_fn, timeout_s: int = 600) -> list[str]` (buy 1 → wait filled → sell 1 → wait filled; aborts and cancels on timeout).
+- Produces: `kis_status_lines(deps, now) -> list[str]` (env flag, mode, last check age, gate reasons, hard limits) appended to `/status`; `roundtrip(deps, ticker: str, env: Literal["mock","live"], now_fn, wait_fn, timeout_s: int = 600) -> list[str]` — sends through the same `SwitchingBroker` path (gate, hard limits, `pre_send_check`, idempotency) with intents of kind `new_buy` qty 1 then `sell` of **the filled qty only**; aborts and cancels on timeout; for `live` it requires the live gate exactly like the bot.
+- Produces: `TelegramPoller` drops an `update_id` it has already handled (in-memory set of the last 1000 ids plus the persisted offset).
 - [ ] **Step 1: Write the failing tests**
   - `test_kischeck_command_reports_ok` (fake mock broker) and `test_kischeck_without_kis_configured`.
   - `test_status_shows_gate_reasons`.
   - `test_roundtrip_buys_then_sells_one_share` (fake fills immediately) and `test_roundtrip_timeout_cancels`.
+  - `test_roundtrip_respects_limits`: 1 share at $150 with max order $100 → refused, 0 POSTs.
+  - `test_roundtrip_sells_only_filled_qty`: buy times out with 0 filled → cancel, no sell sent.
+  - `test_duplicate_telegram_update_handled_once`: the same update (`/pause`, `update_id` 7) delivered in two polls → `handle_text` called once.
   - `test_no_secret_anywhere_after_full_flow`: run place/sync/cancel/auth-failure/check/backup snapshot with the fake; then assert none of the key, secret, issued token strings appear in: a full SQL dump of the DB, `caplog.text`, every `deps.notifier` message, and the decompressed snapshot bytes.
 - [ ] **Step 2: Run** — Expected: FAIL.
 - [ ] **Step 3: Implement.**
