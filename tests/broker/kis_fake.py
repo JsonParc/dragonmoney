@@ -144,3 +144,33 @@ class FakeKis:
             "token_type": "Bearer",
             "expires_in": int(self.token_ttl_s),
         })
+
+
+# ---- fixture builders for the read endpoints (field names mirror KIS) ----
+QUOTE_PATH = "/uapi/overseas-price/v1/quotations/price"
+BALANCE_PATH = "/uapi/overseas-stock/v1/trading/inquire-balance"
+PRESENT_PATH = "/uapi/overseas-stock/v1/trading/inquire-present-balance"
+_OK = {"rt_cd": "0", "msg_cd": "MCA00000", "msg1": "ok"}
+
+
+def quote_body(last="187.25", base="185.00") -> dict:
+    out = {}
+    if last is not None:
+        out["last"] = last
+    if base is not None:
+        out["base"] = base
+    return {**_OK, "output": out}
+
+
+def balance_body(holdings: list[tuple[str, int, str, str]]) -> dict:
+    """holdings: (ticker, qty, avg price, current price)."""
+    rows = [{"ovrs_pdno": t, "ovrs_cblc_qty": str(q), "pchs_avg_pric": a, "now_pric2": p}
+            for t, q, a, p in holdings]
+    return {**_OK, "output1": rows, "output2": {}, "ctx_area_fk200": "", "ctx_area_nk200": ""}
+
+
+def present_balance_body(usd="512.30") -> dict:
+    return {**_OK, "output1": [], "output2": [
+        {"crcy_cd": "KRW", "frcr_dncl_amt_2": "0"},
+        {"crcy_cd": "USD", "frcr_dncl_amt_2": usd},
+    ], "output3": {}}
