@@ -116,7 +116,9 @@ def _sent_before(r: OrderRow, sess: Session) -> bool:
         except ValueError:
             d = None
         # an order sent at/after the open has an order date >= the open's calendar date, whether KIS dates
-        # its orders in KST or in New York time (the open is on the same date in both)
+        # its orders in KST or in New York time (the open is on the same date in both).
+        # ASSUMPTION (unverified until Task 9 on the KIS server): KIS never dates an order earlier than its
+        # US session date. If that turns out false, delete this ODT proof: without it rows only overcount.
         if d is not None and d < min(sess.open_kst.astimezone(KST).date(), sess.open_kst.astimezone(NY).date()):
             return True
     return False

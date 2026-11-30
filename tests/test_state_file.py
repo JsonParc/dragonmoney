@@ -93,3 +93,55 @@ def test_cli_export_import_and_demo(tmp_path):
     out = tmp_path / "mine.json"
     assert run("--export", str(out)).returncode == 0
     assert json.loads(out.read_text(encoding="utf-8"))["state"]["debates"]
+
+
+def _order(key, broker, status="filled", oid=None):
+    d = {"idempotency_key": key, "ticker": "AAPL", "side": "buy", "qty": 1, "kind": "new_buy", "limit_price": 150.0,
+         "status": status, "created_at": "2026-12-01T15:00:00", "broker": broker}
+    if oid is not None:
+        d["id"] = oid
+    return d
+
+
+def _orders(d):
+    from sqlalchemy import select
+
+    from stockbot.models import OrderRow
+    with d.session_factory() as s:
+        return {r.idempotency_key: (r.id, r.broker, r.status) for r in s.execute(select(OrderRow)).scalars()}
+
+
+def test_import_never_touches_kis_orders():
+    from stockbot.state_file import _load_row
+    from stockbot.models import OrderRow
+
+    d = make_deps()
+    with d.session_factory() as s:
+        for row in (_order("live1", "kis_live", oid=1), _order("live2", "kis_live", "unknown", oid=2),
+                    _order("mock1", "kis_mock", "open", oid=3), _order("old_paper", "paper", oid=4)):
+            s.add(_load_row(OrderRow, row))
+        s.commit()
+    f = {"format": FORMAT, "version": 1, "state": {"orders": [
+        _order("pc_paper", "paper", oid=1),            # id clashes with a kept KIS row
+        _order("pc_live", "kis_live", oid=10),         # KIS rows in a file are skipped
+        _order("live1", "paper", oid=11),              # same key as a kept KIS row: the KIS row wins
+    ]}}
+    assert import_state(d, f)["orders"] == 1
+    rows = _orders(d)
+    assert rows["live1"] == (1, "kis_live", "filled") and rows["live2"] == (2, "kis_live", "unknown")
+    assert rows["mock1"] == (3, "kis_mock", "open")
+    assert "old_paper" not in rows and "pc_live" not in rows
+    assert rows["pc_paper"][1] == "paper" and rows["pc_paper"][0] not in (1, 2, 3)
+
+
+def test_import_refused_while_live_trading_enabled(trained):
+    f = json.loads(json.dumps(export_state(trained, T)))
+    before = _orders(trained)
+    trained.settings = trained.settings.model_copy(update={"live_trading_enabled": True})
+    with pytest.raises(ValueError, match="실전 거래가 켜져 있는 동안에는 학습 파일을 불러올 수 없습니다."):
+        import_state(trained, f)
+    c = TestClient(create_app(trained, trained.settings, now_fn=lambda: T))
+    c.post("/api/login", json={"password": "pw"})
+    r = c.post("/api/state/import", json={"file": f, "pin": "1234"})
+    assert r.status_code == 422 and "실전 거래가 켜져 있는 동안" in r.json()["detail"]
+    assert _orders(trained) == before

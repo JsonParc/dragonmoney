@@ -82,7 +82,37 @@ def export_state(deps, now: datetime, include_cache: bool = False) -> dict[str, 
     }
 
 
+LIVE_IMPORT_REFUSED = "실전 거래가 켜져 있는 동안에는 학습 파일을 불러올 수 없습니다."
+
+
+def _is_kis(broker) -> bool:
+    return isinstance(broker, str) and broker.startswith("kis_")
+
+
+def _import_orders(s, rows: list[dict]) -> int:
+    """Replace the order rows, except KIS (real/mock broker) rows: those are never deleted and never
+    taken from a file — they carry today's live buy total and the unknown-order duplicate blocks."""
+    kept = [r for r in s.execute(select(m.OrderRow)).scalars() if _is_kis(r.broker)]
+    kept_ids = {r.id for r in kept}
+    kept_keys = {r.idempotency_key for r in kept}
+    s.execute(delete(m.OrderRow).where(m.OrderRow.id.not_in(kept_ids)) if kept_ids else delete(m.OrderRow))
+    n = 0
+    for row in rows:
+        if _is_kis(row.get("broker")):
+            continue
+        obj = _load_row(m.OrderRow, row)
+        if obj.idempotency_key in kept_keys:  # the KIS row is the truth for this order
+            continue
+        if obj.id in kept_ids:
+            obj.id = None
+        s.add(obj)
+        n += 1
+    return n
+
+
 def import_state(deps, data: dict[str, Any]) -> dict[str, int]:
+    if getattr(deps.settings, "live_trading_enabled", False):
+        raise ValueError(LIVE_IMPORT_REFUSED)
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise ValueError("dragonmoney 학습 파일이 아닙니다.")
     if int(data.get("version", 0)) > VERSION:
@@ -92,6 +122,9 @@ def import_state(deps, data: dict[str, Any]) -> dict[str, int]:
     with deps.session_factory() as s:
         for name, model in {**TABLES, **CACHE_TABLES}.items():
             if name not in st:
+                continue
+            if model is m.OrderRow:
+                counts[name] = _import_orders(s, st[name])
                 continue
             s.execute(delete(model))
             for row in st[name]:

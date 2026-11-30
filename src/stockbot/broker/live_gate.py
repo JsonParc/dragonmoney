@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timedelta, timezone
-from typing import Callable
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable, Literal
 
 from stockbot.broker.kis import _session_for
 from stockbot.broker.kis_client import KisSchemaError
-from stockbot.risk.hard_limits import HardLimits, usd
+from stockbot.market_calendar import next_trading_day
+from stockbot.risk.hard_limits import SESSION_MARGIN, HardLimits, usd
 from stockbot.secrets_filter import redact
 from stockbot.settings_store import get_kv, set_kv
 from stockbot.telegram.commands import set_paused
@@ -24,7 +25,9 @@ CHECK_MAX_AGE = timedelta(hours=24)
 CHECK_KEY = "kis_check_ok"
 DAY_START_KEY = "kis_day_start"
 LOSS_ALERT_KEY = "kis_day_loss_alerted"
+REPAUSE_NOTE_KEY = "kis_day_loss_repause_noted"
 LOSS_REASON = "실전 하루 손실 한도 초과"
+REPAUSE_NOTE = "실전 하루 손실 한도를 여전히 넘어 다시 멈췄습니다 (다음 장에 초기화)"
 
 
 def _aware(t: datetime) -> datetime:
@@ -46,10 +49,15 @@ class LiveGate:
     def synced(self) -> bool:
         return self._synced
 
-    def reasons(self, now: datetime | None = None) -> list[str]:
-        """Every unmet condition, in a fixed order. Empty list = real orders allowed."""
+    def reasons(self, now: datetime | None = None, side: Literal["buy", "sell"] = "buy") -> list[str]:
+        """Every unmet condition, in a fixed order. Empty list = this real order is allowed.
+
+        A pause blocks buys only: stop-loss and other sells continue while paused (spec 5.7). Every
+        other condition applies to both sides. An unknown side is treated as a buy (and reported)."""
         now = _aware(now if now is not None else self._clock())
         out: list[str] = []
+        if side not in ("buy", "sell"):
+            out.append(f"알 수 없는 주문 방향: {side!r}")
         if getattr(self.settings, "live_trading_enabled", False) is not True:
             out.append("STOCKBOT_LIVE_TRADING_ENABLED 꺼짐")
         try:
@@ -65,7 +73,7 @@ class LiveGate:
             out.append(check)
         if not self._synced:
             out.append("계좌 동기화 전")
-        if mode is not None and mode.paused is not False:
+        if side != "sell" and mode is not None and mode.paused is not False:
             out.append(f"일시정지 중 ({mode.pause_reason})" if mode.pause_reason else "일시정지 중")
         missing = HardLimits.from_settings(self.settings).missing()
         if missing:
@@ -103,45 +111,79 @@ def _number(x) -> float | None:
     return None
 
 
+def loss_session_date(now: datetime) -> date:
+    """US session a daily-loss call belongs to. Up to the close + 1 h a call stays on the session that
+    just closed (post-close checks); after that it is filed under the UPCOMING session, so the pre-open
+    sync sets that session's baseline (spec 5.6: the day's first sync)."""
+    now = _aware(now)
+    s = _session_for(now)  # the latest session that opened at or before now
+    if now > s.close_kst + SESSION_MARGIN:
+        return next_trading_day(s.date)
+    return s.date
+
+
+def _record_date(rec) -> str | None:
+    """The record's ISO session date, or None when the record is not a dict with a valid date."""
+    if not isinstance(rec, dict) or not isinstance(rec.get("date"), str):
+        return None
+    try:
+        date.fromisoformat(rec["date"])
+    except ValueError:
+        return None
+    return rec["date"]
+
+
+def _send_once(deps, text: str, key: str, session_date: str) -> None:
+    """Send and remember (KV) for this session; a failed send is retried on the next call."""
+    try:
+        deps.notifier.send(text)
+    except Exception as e:  # the pause already holds
+        log.warning(redact(f"daily loss alert failed: {type(e).__name__}: {e}"))
+        return
+    with deps.session_factory() as s:
+        set_kv(s, key, session_date)
+        s.commit()
+
+
 def daily_loss_guard(deps, broker, now: datetime) -> bool:
     """True when today's live loss is over STOCKBOT_LIVE_MAX_DAILY_LOSS_USD: new buys are paused
-    (persisted) and one alert is sent per US session (remembered in KV across restarts).
+    (persisted; sells continue) and one alert is sent per US session (remembered in KV across restarts).
+    If the user resumes and the loss is still over the cap, it pauses again with one short note per session.
 
-    The day's baseline is the equity at the first call of the US session (stored in KV). Errors from
+    The baseline is the equity at the first call filed under the session (see loss_session_date), stored
+    in KV. A baseline record that exists but is unreadable fails closed (pause + alert). Errors from
     broker.equity() propagate; a non-finite equity raises KisSchemaError.
     """
     cap = HardLimits.from_settings(deps.settings).max_daily_loss_usd
     if _number(cap) is None or cap <= 0:
         return False  # the live gate is closed anyway (limits incomplete)
-    session_date = _session_for(_aware(now)).date.isoformat()
+    session_date = loss_session_date(now).isoformat()
     equity = broker.equity()
     if _number(equity) is None:
         raise KisSchemaError(f"KIS 평가금액이 숫자가 아님: {equity!r}")
     with deps.session_factory() as s:
         rec = get_kv(s, DAY_START_KEY)
-        if not (isinstance(rec, dict) and rec.get("date") == session_date):
+        rec_date = _record_date(rec)
+        if rec is None or (rec_date is not None and rec_date != session_date):
             set_kv(s, DAY_START_KEY, {"date": session_date, "equity": float(equity)})
             s.commit()
             return False
-        start = _number(rec.get("equity"))
+        start = _number(rec.get("equity")) if rec_date is not None else None
         alerted = get_kv(s, LOSS_ALERT_KEY) == session_date
-    if start is None:  # today's baseline is unreadable: cannot tell the loss, so stop buying
-        text = "⛔ 실전 하루 손실 기준값을 읽을 수 없어 신규 매수를 멈췄습니다. 확인 후 /resume (PIN)"
+        noted = get_kv(s, REPAUSE_NOTE_KEY) == session_date
+    if start is None:  # the baseline record is unreadable: cannot tell the loss, so stop buying
+        text = "⛔ 실전 하루 손실 기준값을 읽을 수 없어 신규 매수를 멈췄습니다. 손절 매도는 계속합니다. 확인 후 /resume (PIN)"
     else:
         loss = start - equity
         if not loss > cap:
             return False
         text = (f"⛔ {LOSS_REASON}: 시작 {usd(start)} → 현재 {usd(equity)} (손실 {usd(loss)}, 한도 {usd(cap)}).\n"
                 f"신규 매수를 멈췄습니다. 손절 매도는 계속합니다. 확인 후 /resume (PIN)")
-    if not deps.runtime().mode.paused:
+    was_paused = deps.runtime().mode.paused
+    if not was_paused:
         set_paused(deps, True, LOSS_REASON)
     if not alerted:
-        try:
-            deps.notifier.send(text)
-        except Exception as e:  # retried on the next call; the pause already holds
-            log.warning(redact(f"daily loss alert failed: {type(e).__name__}: {e}"))
-        else:
-            with deps.session_factory() as s:
-                set_kv(s, LOSS_ALERT_KEY, session_date)
-                s.commit()
+        _send_once(deps, text, LOSS_ALERT_KEY, session_date)
+    elif not was_paused and not noted:  # resumed, still over the cap: paused again
+        _send_once(deps, "⛔ " + REPAUSE_NOTE, REPAUSE_NOTE_KEY, session_date)
     return True

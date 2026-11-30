@@ -125,6 +125,28 @@ def test_gate_requires_every_condition(session_factory, name):
         assert "수동 정지 사유" in reasons[0]
 
 
+def test_pause_blocks_buys_only(session_factory):
+    g = open_gate(session_factory, runtime=real_runtime(True, "실전 하루 손실 한도 초과"))
+    assert g.reasons(NOW, side="sell") == []
+    r = g.reasons(NOW, side="buy")
+    assert len(r) == 1 and "일시정지" in r[0]
+    assert g.reasons(NOW) == r  # buy is the default
+
+
+def test_sells_still_need_every_other_condition(session_factory):
+    rt = real_runtime(True, "x")
+    g = LiveGate(live_settings(live_trading_enabled=False, live_max_order_usd=None), session_factory,
+                 lambda: rt, lambda: NOW)
+    r = g.reasons(NOW, side="sell")
+    assert len(r) == 4 and not any("일시정지" in x for x in r)
+
+
+def test_unknown_side_is_refused_like_a_buy(session_factory):
+    g = open_gate(session_factory, runtime=real_runtime(True, "x"))
+    r = g.reasons(NOW, side="short")
+    assert any("주문 방향" in x for x in r) and any("일시정지" in x for x in r)
+
+
 def test_reasons_in_fixed_order(session_factory):
     with session_factory() as s:
         set_kv(s, "kis_check_ok", {"env": "kis_mock", "at": NOW.isoformat()})
@@ -354,11 +376,63 @@ def test_daily_loss_baseline_resets_next_session():
     assert len([m for m in d.notifier.messages if "손실" in m.text]) == 2
 
 
-def test_daily_loss_before_open_uses_previous_session():
+def test_daily_loss_pre_open_call_files_under_upcoming_session():
     d = loss_deps()
-    assert daily_loss_guard(d, FakeBroker(1000.0), SESS.open_kst - timedelta(hours=2)) is False
+    assert daily_loss_guard(d, FakeBroker(1000.0), SESS.open_kst - timedelta(minutes=30)) is False
+    with d.session_factory() as s:
+        assert get_kv(s, "kis_day_start") == {"date": SESSION.isoformat(), "equity": 1000.0}
+
+
+def test_daily_loss_post_close_call_stays_on_closed_session():
+    d = loss_deps()
+    assert daily_loss_guard(d, FakeBroker(1000.0), PREV.close_kst + timedelta(minutes=30)) is False
     with d.session_factory() as s:
         assert get_kv(s, "kis_day_start")["date"] == PREV.date.isoformat()
+    # past close + 1 h: the next session (here SESSION, across the night)
+    assert daily_loss_guard(d, FakeBroker(990.0), PREV.close_kst + timedelta(hours=1, minutes=1)) is False
+    with d.session_factory() as s:
+        assert get_kv(s, "kis_day_start") == {"date": SESSION.isoformat(), "equity": 990.0}
+
+
+def test_daily_loss_baseline_from_pre_open_sync_pauses_in_session():
+    d = loss_deps()
+    assert daily_loss_guard(d, FakeBroker(1000.0), SESS.open_kst - timedelta(minutes=30)) is False
+    assert daily_loss_guard(d, FakeBroker(990.0), SESS.open_kst + timedelta(minutes=5)) is False  # same baseline
+    assert daily_loss_guard(d, FakeBroker(950.0), SESS.open_kst + timedelta(hours=2)) is True
+    assert d.runtime().mode.paused
+    with d.session_factory() as s:
+        assert get_kv(s, "kis_day_start") == {"date": SESSION.isoformat(), "equity": 1000.0}
+
+
+@pytest.mark.parametrize("rec", ["junk", 5, [1], {"equity": 1000.0}, {"date": "nope", "equity": 1000.0},
+                                 {"date": 20261201, "equity": 1000.0}])
+def test_daily_loss_unreadable_baseline_record_fails_closed(rec):
+    d = loss_deps()
+    with d.session_factory() as s:
+        set_kv(s, "kis_day_start", rec)
+        s.commit()
+    assert daily_loss_guard(d, FakeBroker(1000.0), NOW) is True
+    assert d.runtime().mode.paused
+    assert len([m for m in d.notifier.messages if "기준값" in m.text]) == 1
+    with d.session_factory() as s:
+        assert get_kv(s, "kis_day_start") == rec  # not reset
+
+
+def test_daily_loss_repause_after_resume_notes_once():
+    from stockbot.telegram.commands import set_paused
+
+    d = loss_deps()
+    assert daily_loss_guard(d, FakeBroker(1000.0), NOW) is False
+    assert daily_loss_guard(d, FakeBroker(900.0), NOW) is True
+    set_paused(d, False)                                     # user /resume, still over the cap
+    assert daily_loss_guard(d, FakeBroker(900.0), NOW + timedelta(minutes=1)) is True
+    assert d.runtime().mode.paused
+    notes = [m.text for m in d.notifier.messages if "다시 멈췄습니다" in m.text]
+    assert len(notes) == 1 and "다음 장에 초기화" in notes[0]
+    set_paused(d, False)
+    assert daily_loss_guard(d, FakeBroker(900.0), NOW + timedelta(minutes=2)) is True
+    assert len([m for m in d.notifier.messages if "다시 멈췄습니다" in m.text]) == 1
+    assert len([m for m in d.notifier.messages if "손실 한도 초과:" in m.text]) == 1
 
 
 def test_daily_loss_without_cap_does_nothing():
