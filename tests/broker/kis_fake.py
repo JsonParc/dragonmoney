@@ -66,10 +66,10 @@ class FakeKis:
         self._queued.setdefault((method.upper(), path, tr_id), []).append(
             self._mk(body, status, headers, text, handler))
 
-    def fail_next(self, path: str, kind: str) -> None:
+    def fail_next(self, path: str, kind: str, method: str | None = None) -> None:
         if kind not in ("timeout", "auth", "rate", "http500"):
             raise ValueError(kind)
-        self._failures.setdefault(path, []).append(kind)
+        self._failures.setdefault(path, []).append((kind, method.upper() if method else None))
 
     def calls_to(self, path: str) -> list[Call]:
         return [c for c in self.calls if c.path == path]
@@ -91,9 +91,11 @@ class FakeKis:
         call = Call(request.method, path, request.headers.get("tr_id", ""), str(request.url),
                     dict(request.headers), dict(request.url.params), body)
         self.calls.append(call)
-        kinds = self._failures.get(path)
-        if kinds:
-            return self._failure(kinds.pop(0), request)
+        kinds = self._failures.get(path) or []
+        for i, (kind, m) in enumerate(kinds):
+            if m is None or m == call.method:
+                kinds.pop(i)
+                return self._failure(kind, request)
         resp = None
         for key in ((call.method, path, call.tr_id), (call.method, path, None)):
             q = self._queued.get(key)
@@ -108,7 +110,10 @@ class FakeKis:
         if resp is None:
             return httpx.Response(404, json={"rt_cd": "1", "msg_cd": "NOROUTE", "msg1": f"no route {call.method} {path} {call.tr_id}"})
         if resp.handler:
-            status, rbody, rheaders = resp.handler(call)
+            out = resp.handler(call)
+            if isinstance(out, httpx.Response):
+                return out
+            status, rbody, rheaders = out
             return httpx.Response(status, json=rbody, headers=rheaders)
         if resp.text is not None:
             return httpx.Response(resp.status, text=resp.text, headers=resp.headers)

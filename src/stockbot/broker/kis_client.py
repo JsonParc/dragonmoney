@@ -7,6 +7,7 @@ the outcome unknown and a blind retry could double an order.
 from __future__ import annotations
 
 import re
+import threading
 import time
 from datetime import datetime
 from typing import Callable, Literal
@@ -86,27 +87,36 @@ class KisClient:
         self._last_call: float | None = None
         self._token: str | None = None
         self._token_expiry: float = 0.0
-        self._last_failed_issue: float | None = None
+        self._last_issue_attempt: float | None = None
+        self._token_lock = threading.RLock()
+        self._pace_lock = threading.Lock()
         register_secret(app_key)
         register_secret(app_secret)
 
     # ---- tr_id ----
     def tr(self, tr_id: str) -> str:
-        """Mock server ids differ from live ones by the first letter T -> V."""
-        if self.env == "mock" and tr_id.startswith("T"):
+        """Mock server ids differ from live ones by the first letter T/J/C -> V."""
+        if self.env == "mock" and tr_id[:1] in ("T", "J", "C"):
             return "V" + tr_id[1:]
         return tr_id
 
     # ---- token ----
     def token(self) -> str:
-        now = self._clock()
-        if self._token and now < self._token_expiry - TOKEN_REFRESH_MARGIN_S:
-            return self._token
-        return self._issue_token(now)
+        with self._token_lock:
+            now = self._clock()
+            if self._token and now < self._token_expiry - TOKEN_REFRESH_MARGIN_S:
+                return self._token
+            if self._issue_blocked(now):
+                if self._token and now < self._token_expiry:  # inside the refresh margin but still valid
+                    return self._token
+                raise KisAuthError("token issuance attempted within the last 60 seconds; not retrying yet")
+            return self._issue_token(now)
+
+    def _issue_blocked(self, now: float) -> bool:
+        return self._last_issue_attempt is not None and now - self._last_issue_attempt < TOKEN_ISSUE_MIN_GAP_S
 
     def _issue_token(self, now: float) -> str:
-        if self._last_failed_issue is not None and now - self._last_failed_issue < TOKEN_ISSUE_MIN_GAP_S:
-            raise KisAuthError("token issuance failed recently; not retrying within 60 seconds")
+        self._last_issue_attempt = now  # every attempt counts, success or failure
         try:
             resp = self._http.post(
                 self._base + TOKEN_PATH,
@@ -115,33 +125,33 @@ class KisClient:
             data = resp.json()
             tok = data["access_token"]
             expiry = datetime.strptime(data["access_token_token_expired"], TOKEN_EXPIRY_FORMAT).replace(tzinfo=KST)
-        except Exception as e:  # any failure to obtain a usable token
-            self._last_failed_issue = now
-            self._token = None
+        except Exception as e:  # any failure to obtain a usable token; a still-held old token is kept
             raise KisAuthError(redact(f"token issuance failed: {type(e).__name__}")) from None
         self._token = tok
         self._token_expiry = expiry.timestamp()
-        self._last_failed_issue = None
         register_secret(tok)
         return tok
 
-    def _invalidate_token(self) -> None:
-        self._token = None
+    def _invalidate_token(self, failed_token: str) -> None:
+        """Drop the token only if it is still the one that failed (another thread may have refreshed it)."""
+        with self._token_lock:
+            if self._token == failed_token:
+                self._token = None
 
     # ---- transport ----
     def _pace(self) -> None:
-        now = self._clock()
-        if self._last_call is not None:
-            wait = self._gap - (now - self._last_call)
-            if wait > 0:
-                self._sleep(wait)
-        self._last_call = self._clock()
+        with self._pace_lock:
+            now = self._clock()
+            if self._last_call is not None:
+                wait = self._gap - (now - self._last_call)
+                if wait > 0:
+                    self._sleep(wait)
+            self._last_call = self._clock()
 
     def _request(
-        self, method: str, path: str, tr_id: str, *, params: dict | None = None, body: dict | None = None,
-        extra_headers: dict | None = None,
+        self, method: str, path: str, tr_id: str, tok: str, *, params: dict | None = None,
+        body: dict | None = None, extra_headers: dict | None = None, strict: bool = False,
     ) -> tuple[dict, dict]:
-        tok = self.token()
         headers = {
             "content-type": "application/json; charset=utf-8",
             "authorization": f"Bearer {tok}",
@@ -157,10 +167,10 @@ class KisClient:
             resp = self._http.request(method, self._base + path, params=params, json=body, headers=headers)
         except (httpx.TimeoutException, httpx.TransportError) as e:
             raise KisTimeout(redact(f"{method} {path}: {type(e).__name__}")) from None
-        return self._parse(resp, method, path)
+        return self._parse(resp, method, path, strict)
 
     @staticmethod
-    def _parse(resp: httpx.Response, method: str, path: str) -> tuple[dict, dict]:
+    def _parse(resp: httpx.Response, method: str, path: str, strict: bool = False) -> tuple[dict, dict]:
         rheaders = {k.lower(): v for k, v in resp.headers.items()}
         where = f"{method} {path}"
         try:
@@ -178,6 +188,9 @@ class KisClient:
         if msg_cd == RATE_CODE:
             raise KisRateLimited(redact(f"{where}: rate limited ({msg})"))
         rt_cd = data.get("rt_cd")
+        if strict and (rt_cd is None or (str(rt_cd) != "0" and not msg_cd)):
+            # an order outcome is only definite with an explicit rt_cd (and msg_cd on rejection)
+            raise KisSchemaError(redact(f"{where}: response without a definite rt_cd (HTTP {resp.status_code})"))
         if (rt_cd is not None and str(rt_cd) != "0") or (rt_cd is None and resp.status_code >= 400):
             raise KisApiError(
                 redact(f"{where}: rt_cd={rt_cd} msg_cd={msg_cd} msg={msg} (HTTP {resp.status_code})"),
@@ -191,8 +204,9 @@ class KisClient:
         refreshed = False
         rate_tries = 0
         while True:
+            tok = self.token()
             try:
-                return self._request("GET", path, tr_id, params=params, extra_headers=extra_headers)
+                return self._request("GET", path, tr_id, tok, params=params, extra_headers=extra_headers)
             except KisRateLimited:
                 if rate_tries >= len(RATE_RETRY_SLEEPS):
                     raise
@@ -202,7 +216,7 @@ class KisClient:
                 if refreshed:
                     raise
                 refreshed = True
-                self._invalidate_token()
+                self._invalidate_token(tok)
 
     def get_all(
         self, path: str, tr_id: str, params: dict, list_key: str = "output1",
@@ -221,9 +235,16 @@ class KisClient:
                 break
             page_params = {**params, fk: body.get("ctx_area_fk200", ""), nk: body.get("ctx_area_nk200", "")}
             extra = {"tr_cont": "N"}
+        else:
+            raise KisSchemaError(f"GET {path}: more than {max_pages} pages; result truncated")
         return rows
 
     def post(self, path: str, tr_id: str, body: dict) -> dict:
         """POST (orders). Never retried: a timeout means the outcome is unknown (KisTimeout)."""
-        data, _ = self._request("POST", path, tr_id, body=body)
+        tok = self.token()
+        try:
+            data, _ = self._request("POST", path, tr_id, tok, body=body, strict=True)
+        except KisSchemaError as e:
+            # the order was sent but the answer is unusable: it may well have been accepted
+            raise KisTimeout(redact(f"{e} (order outcome unknown)")) from None
         return data

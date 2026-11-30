@@ -1,3 +1,5 @@
+import threading
+
 import httpx
 import pytest
 
@@ -81,6 +83,14 @@ def test_mock_tr_id_prefix():
     assert KisClient("live", "k" * 10, "s" * 10, "1234567801").tr("TTTT1002U") == "TTTT1002U"
 
 
+@pytest.mark.parametrize("tr,mock", [
+    ("JTTT1002U", "VTTT1002U"), ("CTRP6504R", "VTRP6504R"), ("TTTS3012R", "VTTS3012R"), ("HHDFS00000300", "HHDFS00000300"),
+])
+def test_mock_tr_prefix_rules(tr, mock):
+    assert KisClient("mock", "k" * 10, "s" * 10, "1234567801").tr(tr) == mock
+    assert KisClient("live", "k" * 10, "s" * 10, "1234567801").tr(tr) == tr
+
+
 def test_account_parsing():
     a = KisClient("live", "k" * 10, "s" * 10, "12345678-01")
     b = KisClient("live", "k" * 10, "s" * 10, "1234567801")
@@ -130,19 +140,45 @@ def test_rate_limited_read_gives_up_after_three_retries():
 
 
 def test_auth_error_refreshes_token_once():
-    c, fake, *_ = make()
+    c, fake, clock, _ = make()
+    c.get(PATH, "TTTS3012R", {})
+    clock.t += 61
     fake.fail_next(PATH, "auth")
     c.get(PATH, "TTTS3012R", {})
     assert fake.token_issues == 2
 
 
-def test_auth_error_twice_raises():
+def test_auth_error_within_60s_of_issuance_raises_without_hitting_token_endpoint():
     c, fake, *_ = make()
+    fake.fail_next(PATH, "auth")
+    with pytest.raises(KisAuthError):
+        c.get(PATH, "TTTS3012R", {})
+    assert len(fake.token_calls) == 1
+
+
+def test_token_inside_refresh_margin_does_not_reissue_every_call():
+    c, fake, clock, _ = make()
+    c.get(PATH, "TTTS3012R", {})
+    clock.t = T0 + 86400 - 4 * 60
+    c.get(PATH, "TTTS3012R", {})  # reissue (gap long past)
+    fake.token_ttl_s = 120  # next token is already inside the margin
+    clock.t += 61
+    c.get(PATH, "TTTS3012R", {})
+    n = len(fake.token_calls)
+    c.get(PATH, "TTTS3012R", {})
+    c.get(PATH, "TTTS3012R", {})
+    assert len(fake.token_calls) == n
+
+
+def test_auth_error_twice_raises():
+    c, fake, clock, _ = make()
+    c.get(PATH, "TTTS3012R", {})
+    clock.t += 61
     fake.fail_next(PATH, "auth")
     fake.fail_next(PATH, "auth")
     with pytest.raises(KisAuthError):
         c.get(PATH, "TTTS3012R", {})
-    assert len(fake.calls) == 2
+    assert len(fake.calls) == 3  # initial call + two rejected attempts
 
 
 def test_post_timeout_raises_kis_timeout_and_is_not_retried():
@@ -198,7 +234,8 @@ def test_paging_follows_tr_cont():
 def test_paging_stops_at_max_pages():
     c, fake, *_ = make()
     fake.set("GET", "/loop", "TR1", body={"rt_cd": "0", "output1": [{"i": 1}]}, headers={"tr_cont": "M"})
-    assert len(c.get_all("/loop", "TR1", {}, max_pages=3)) == 3
+    with pytest.raises(KisSchemaError):
+        c.get_all("/loop", "TR1", {}, max_pages=3)
     assert len(fake.calls_to("/loop")) == 3
 
 
@@ -238,3 +275,79 @@ def test_error_text_is_redacted():
     with pytest.raises(KisApiError) as ei:
         c.post(ORDER, "TTTT1002U", {})
     assert "APPSECRET-1234567890" not in str(ei.value) and "APPSECRET-1234567890" not in ei.value.msg
+
+
+def test_post_unusable_responses_are_unknown_outcome():
+    cases = [
+        dict(status=500, text="boom"),
+        dict(status=200, text="<html>"),
+        dict(status=502, body={"error": "bad gateway"}),
+        dict(status=200, body=["not", "object"]),
+        dict(status=200, body={"msg1": "no rt_cd"}),
+        dict(status=500, body={"rt_cd": "1", "msg1": "no msg_cd"}),
+    ]
+    for kw in cases:
+        c, fake, *_ = make()
+        fake.set("POST", ORDER, **kw)
+        with pytest.raises(KisTimeout):
+            c.post(ORDER, "TTTT1002U", {})
+        assert len(fake.calls_to(ORDER)) == 1, kw
+
+
+def test_post_non_json_401_stays_auth_error():
+    c, fake, *_ = make()
+    fake.set("POST", ORDER, status=401, text="unauthorized")
+    with pytest.raises(KisAuthError):
+        c.post(ORDER, "TTTT1002U", {})
+
+
+def test_get_all_raises_when_max_pages_truncates():
+    c, fake, *_ = make()
+    fake.set("GET", "/loop", "TR1", body={"rt_cd": "0", "output1": [{"i": 1}]}, headers={"tr_cont": "M"})
+    with pytest.raises(KisSchemaError, match="truncated"):
+        c.get_all("/loop", "TR1", {}, max_pages=3)
+
+
+def test_stale_invalidate_keeps_newer_token():
+    c, fake, clock, _ = make()
+    old = c.token()
+    clock.t += 61
+    c._invalidate_token(old)
+    new = c.token()
+    assert new != old
+    c._invalidate_token(old)  # another thread's stale failure
+    assert c.token() == new
+    assert fake.token_issues == 2
+
+
+def test_concurrent_auth_errors_issue_at_most_one_new_token():
+    c, fake, clock, _ = make()
+    c.get(PATH, "TTTS3012R", {})
+    clock.t += 61
+    barrier = threading.Barrier(2)
+    seen = {"n": 0}
+    lock = threading.Lock()
+
+    def handler(call):
+        # reject whatever token was issued first, accept the refreshed one
+        with lock:
+            seen["n"] += 1
+        if call.headers["authorization"].endswith("0001-abcdef"):
+            return httpx.Response(401, json={"rt_cd": "1", "msg_cd": "EGW00123", "msg1": "expired"})
+        return (200, {"rt_cd": "0", "output1": []}, {})
+
+    fake.set("GET", PATH, handler=handler)
+    errors = []
+
+    def run():
+        try:
+            barrier.wait(5)
+            c.get(PATH, "TTTS3012R", {})
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    ts = [threading.Thread(target=run) for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join(10) for t in ts]
+    assert not errors
+    assert fake.token_issues == 2
