@@ -60,11 +60,15 @@ class KisBroker:
             now = self._t()
             if self._pos_cache and now - self._pos_cache[0] < CACHE_TTL_S:
                 return dict(self._pos_cache[1])
-            rows = self.client.get_all(
-                BALANCE_PATH, self.client.tr("TTTS3012R"),
-                {"CANO": self.client.cano, "ACNT_PRDT_CD": self.client.acnt_prdt_cd,
-                 "OVRS_EXCG_CD": "NASD", "TR_CRCY_CD": "USD",
-                 "CTX_AREA_FK200": "", "CTX_AREA_NK200": ""})
+            # live NASD covers all of the US; mock NASD is Nasdaq only, so ask each exchange
+            exchanges = ("NASD", "NYSE", "AMEX") if self.client.env == "mock" else ("NASD",)
+            rows: list[dict] = []
+            for ex in exchanges:  # any failure aborts the whole call: never a partial portfolio
+                rows.extend(self.client.get_all(
+                    BALANCE_PATH, self.client.tr("TTTS3012R"),
+                    {"CANO": self.client.cano, "ACNT_PRDT_CD": self.client.acnt_prdt_cd,
+                     "OVRS_EXCG_CD": ex, "TR_CRCY_CD": "USD",
+                     "CTX_AREA_FK200": "", "CTX_AREA_NK200": ""}))
             pos = parse_positions(rows)
             self._pos_cache = (now, pos)
             return dict(pos)
@@ -81,6 +85,12 @@ class KisBroker:
             usd = parse_usd_cash(body)
             self._cash_cache = (now, usd)
             return usd
+
+    def invalidate(self) -> None:
+        """Drop cached positions and cash (call after fills)."""
+        with self._lock:
+            self._pos_cache = None
+            self._cash_cache = None
 
     def equity(self) -> float:
         return self.cash() + sum(p.value for p in self.positions().values())

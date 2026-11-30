@@ -1,6 +1,7 @@
 """Parsers for KIS responses. Every KIS field name lives here and nowhere else."""
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 from stockbot.broker.base import Quote
@@ -10,9 +11,12 @@ from stockbot.risk.portfolio import PositionView
 
 def _num(v, what: str) -> float:
     try:
-        return float(str(v).replace(",", ""))
+        x = float(str(v).replace(",", ""))
     except (TypeError, ValueError):
         raise KisSchemaError(f"KIS response field {what} is not a number") from None
+    if not math.isfinite(x):
+        raise KisSchemaError(f"KIS response field {what} is not finite")
+    return x
 
 
 def parse_quote(body: dict, ticker: str, now: datetime) -> Quote:
@@ -23,8 +27,8 @@ def parse_quote(body: dict, ticker: str, now: datetime) -> Quote:
     if last in (None, "") or base in (None, ""):
         raise KisSchemaError("KIS quote response missing last/base")
     price, prev = _num(last, "last"), _num(base, "base")
-    if price <= 0:
-        raise KisSchemaError("KIS quote price is not positive")
+    if price <= 0 or prev <= 0:
+        raise KisSchemaError("KIS quote price/prev close is not positive")
     return Quote(ticker=ticker, price=price, ts=now, prev_close=prev)
 
 

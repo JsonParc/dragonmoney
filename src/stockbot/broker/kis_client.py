@@ -227,7 +227,9 @@ class KisClient:
         extra: dict | None = None
         for _ in range(max_pages):
             body, headers = self.get(path, tr_id, page_params, extra_headers=extra)
-            chunk = body.get(list_key) or []
+            if list_key not in body:
+                raise KisSchemaError(f"GET {path}: {list_key} missing from response")
+            chunk = body[list_key]
             if not isinstance(chunk, list):
                 raise KisSchemaError(f"GET {path}: {list_key} is not a list")
             rows.extend(chunk)
