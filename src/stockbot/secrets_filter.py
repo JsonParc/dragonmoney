@@ -40,18 +40,27 @@ def redact(text: str) -> str:
     return text
 
 
-def _redact_arg(a):
-    return redact(a) if isinstance(a, str) else a
-
-
 class RedactFilter(logging.Filter):
+    """Masks registered secrets in the final message, traceback and stack info of a record."""
+
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
-            record.msg = redact(record.msg)
-        if isinstance(record.args, tuple):
-            record.args = tuple(_redact_arg(a) for a in record.args)
-        elif isinstance(record.args, dict):
-            record.args = {k: _redact_arg(a) for k, a in record.args.items()}
+        try:
+            msg = record.getMessage()
+        except Exception:  # bad format/args: fall back to masking what we can
+            msg = str(record.msg)
+            if record.args:
+                msg = f"{msg} {record.args}"
+        record.msg = redact(msg)
+        record.args = None
+        if record.exc_info and record.exc_info[0] is not None and not record.exc_text:
+            try:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:
+                record.exc_text = None
+        if record.exc_text:
+            record.exc_text = redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact(record.stack_info)
         return True
 
 
@@ -62,13 +71,24 @@ def install_log_filter() -> None:
     with _lock:
         if _installed:
             return
+        flt = RedactFilter()
+        old = logging.getLogRecordFactory()
+
+        def factory(*args, **kwargs):
+            record = old(*args, **kwargs)
+            flt.filter(record)
+            return record
+
+        logging.setLogRecordFactory(factory)
         _installed = True
-    flt = RedactFilter()
-    old = logging.getLogRecordFactory()
 
-    def factory(*args, **kwargs):
-        record = old(*args, **kwargs)
-        flt.filter(record)
-        return record
 
-    logging.setLogRecordFactory(factory)
+def register_settings_secrets() -> None:
+    """Load Settings and register its secrets; never raises (some commands run without full env)."""
+    try:
+        from stockbot.config import Settings
+
+        for v in secret_values(Settings()):
+            register_secret(v)
+    except Exception:
+        pass

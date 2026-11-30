@@ -43,3 +43,32 @@ def test_live_trading_disabled_by_default():
     s = Settings(_env_file=None, web_password="pw", pin="1234", secret_key="k")
     assert s.live_trading_enabled is False
     assert s.live_max_order_usd is None and s.kis_live_account is None
+
+
+def test_exception_arg_and_traceback_are_redacted(caplog):
+    install_log_filter()
+    register_secret("TRACEBACKSECRET")
+    log = logging.getLogger("y")
+    with caplog.at_level(logging.WARNING):
+        log.warning("failed: %s", RuntimeError("tok=TRACEBACKSECRET"))
+        try:
+            raise RuntimeError("hdr appsecret=TRACEBACKSECRET")
+        except RuntimeError:
+            log.exception("call failed")
+    assert "TRACEBACKSECRET" not in caplog.text
+    assert "failed: tok=***" in caplog.text
+    assert "Traceback" in caplog.text
+
+
+def test_register_settings_secrets_registers_and_never_raises(monkeypatch):
+    from stockbot.secrets_filter import register_settings_secrets
+
+    monkeypatch.setenv("STOCKBOT_WEB_PASSWORD", "pw")
+    monkeypatch.setenv("STOCKBOT_PIN", "1234")
+    monkeypatch.setenv("STOCKBOT_SECRET_KEY", "k")
+    monkeypatch.setenv("STOCKBOT_KIS_LIVE_APP_SECRET", "ENVSECRET-9999")
+    register_settings_secrets()
+    assert redact("x ENVSECRET-9999") == "x ***"
+    monkeypatch.delenv("STOCKBOT_WEB_PASSWORD")
+    monkeypatch.chdir(__import__("tempfile").gettempdir())
+    register_settings_secrets()  # missing required env must not raise
