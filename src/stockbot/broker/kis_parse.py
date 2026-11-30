@@ -73,9 +73,30 @@ def parse_order_odno(body: dict) -> str | None:
     return odno.strip()
 
 
+def _yyyymmdd(v) -> str | None:
+    s = str(v or "").strip()
+    if len(s) != 8 or not s.isdigit():
+        return None
+    try:
+        datetime.strptime(s, "%Y%m%d")
+    except ValueError:
+        return None
+    return s
+
+
+def parse_order_date(body: dict) -> str | None:
+    """Order date (YYYYMMDD) from an order response, if KIS includes one (output.ORD_DT)."""
+    out = body.get("output")
+    return _yyyymmdd(out.get("ORD_DT")) if isinstance(out, dict) else None
+
+
+# fields that mark a ccnl row as an amendment/cancel request rather than an original order
+_AMEND_FIELDS = ("orgn_odno", "rvse_cncl_dvsn", "rvse_cncl_dvsn_cd")
+
+
 @dataclass(frozen=True)
 class KisFill:
-    """One inquire-ccnl row: an order of today with its cumulative fill state."""
+    """One inquire-ccnl row: an order with its cumulative fill state. (ord_dt, odno) identifies it."""
     odno: str
     ticker: str          # KIS symbol (pdno)
     side: str            # "buy" | "sell"
@@ -83,7 +104,9 @@ class KisFill:
     filled_qty: int
     avg_price: float     # average fill price; 0.0 when nothing filled
     remaining_qty: int   # not yet filled and still live (0 once done / cancelled)
-    ord_time: time       # order time of day, KST
+    ord_time: time       # order time of day (time zone: kis.ORD_TZ)
+    ord_dt: str = ""     # order date YYYYMMDD (time zone: kis.ORD_TZ)
+    is_amendment: bool = False  # a cancel/amend row (any amendment field present and non-empty)
 
 
 _SIDES = {"01": "sell", "02": "buy"}
@@ -111,17 +134,20 @@ def parse_fills(rows: list[dict]) -> list[KisFill]:
     for r in rows:
         if not isinstance(r, dict):
             raise KisSchemaError("KIS ccnl row is not an object")
-        for k in ("odno", "pdno", "sll_buy_dvsn_cd", "ft_ord_qty", "ft_ccld_qty", "nccs_qty", "ord_tmd"):
+        for k in ("odno", "pdno", "sll_buy_dvsn_cd", "ft_ord_qty", "ft_ccld_qty", "nccs_qty", "ord_tmd", "ord_dt"):
             if r.get(k) in (None, ""):
                 raise KisSchemaError(f"KIS ccnl row missing {k}")
+        ord_dt = _yyyymmdd(r["ord_dt"])
+        if ord_dt is None:
+            raise KisSchemaError("KIS ccnl field ord_dt is not YYYYMMDD")
         side = _SIDES.get(str(r["sll_buy_dvsn_cd"]).strip())
         if side is None:
             raise KisSchemaError("KIS ccnl row has an unknown sll_buy_dvsn_cd")
         ord_qty = _int(r["ft_ord_qty"], "ft_ord_qty")
         filled = _int(r["ft_ccld_qty"], "ft_ccld_qty")
         remaining = _int(r["nccs_qty"], "nccs_qty")
-        if filled > ord_qty or remaining > ord_qty:
-            raise KisSchemaError("KIS ccnl row has filled/remaining above the order quantity")
+        if filled + remaining > ord_qty:
+            raise KisSchemaError("KIS ccnl row has filled + remaining above the order quantity")
         avg = 0.0
         if filled > 0:
             avg = _num(r.get("ft_ccld_unpr3"), "ft_ccld_unpr3")
@@ -129,5 +155,6 @@ def parse_fills(rows: list[dict]) -> list[KisFill]:
                 raise KisSchemaError("KIS ccnl row has fills without a positive price")
         out.append(KisFill(odno=str(r["odno"]).strip(), ticker=str(r["pdno"]).strip(), side=side,
                            ord_qty=ord_qty, filled_qty=filled, avg_price=avg, remaining_qty=remaining,
-                           ord_time=_tmd(r["ord_tmd"])))
+                           ord_time=_tmd(r["ord_tmd"]), ord_dt=ord_dt,
+                           is_amendment=any(str(r.get(k) or "").strip() for k in _AMEND_FIELDS)))
     return out

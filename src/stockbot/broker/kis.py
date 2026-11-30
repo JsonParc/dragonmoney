@@ -6,15 +6,19 @@ expiry, lost-response reconciliation.
 Order row status machine (rows with broker == self.name):
     staged/executing (claimed) -> sending (committed BEFORE the POST) -> open | rejected | unknown
     open -> filled | cancelling -> expired/filled
-    unknown -> open/filled (adopted from ccnl) | rejected ("미접수 확인", after its session closed)
+    unknown -> open/filled (adopted from ccnl) | stays unknown + manual-cleanup alert after its session
+               (| rejected "미접수 확인" only when AUTO_CLOSE_UNMATCHED is True)
+    open/cancelling of the just-closed session -> filled | expired (day orders), or unknown when the
+               order never appeared in ccnl
 An order whose outcome is unknown is NEVER re-sent, and blocks new orders on its ticker.
+Orders are identified by (order date, odno): KIS order numbers are only unique per date.
 """
 from __future__ import annotations
 
 import logging
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Callable
 
@@ -26,7 +30,7 @@ from stockbot.broker.kis_client import (
     KisApiError, KisAuthError, KisClient, KisError, KisRateLimited, KisSchemaError, KisTimeout,
 )
 from stockbot.broker.kis_parse import (
-    KisFill, parse_fills, parse_order_odno, parse_positions, parse_quote, parse_usd_cash,
+    KisFill, parse_fills, parse_order_date, parse_order_odno, parse_positions, parse_quote, parse_usd_cash,
 )
 from stockbot.broker.kis_symbols import kis_symbol, order_exchange, quote_exchange
 from stockbot.market_calendar import (
@@ -53,6 +57,13 @@ CACHE_TTL_S = 30.0
 
 UNKNOWN_MSG = "응답 유실 — 확인 중"
 NOT_RECEIVED_MSG = "미접수 확인"
+MANUAL_MSG = "주문 결과 확인 불가 — 앱에서 확인 후 수동 정리 필요"
+# Time zone of ccnl ord_dt/ord_tmd and of the ccnl date-range params. The brief says KST; unverified
+# until checked on the KIS mock server (Task 9). Every ccnl date/time use goes through this constant.
+ORD_TZ = KST
+# Close an unknown order that never showed up in ccnl as "미접수 확인" after its session? Off until the
+# ccnl date/time semantics are verified: a wrong miss would unblock a ticker while a real order exists.
+AUTO_CLOSE_UNMATCHED = False
 UNRESOLVED = ("open", "cancelling", "unknown")
 FILL_STATUSES = ("filled", "expired", "open", "cancelling")
 # KIS stamps ord_tmd with its own clock; allow a little skew against our send time
@@ -69,13 +80,13 @@ def limit_price(side: str, last: float) -> float:
         raise ValueError(f"side must be buy or sell, got {side!r}")
     buy = side == "buy"
     raw = Decimal(str(last)) * (Decimal("1.005") if buy else Decimal("0.995"))
-    step = Decimal("0.01") if raw >= 1 else Decimal("0.0001")
-    return float(raw.quantize(step, rounding=ROUND_CEILING if buy else ROUND_FLOOR))
+    return float(_tick(raw, up=buy))
 
 
-def _price_str(price: float) -> str:
-    d = Decimal(str(price))
-    return str(d.quantize(Decimal("0.01") if d >= 1 else Decimal("0.0001")))
+def _tick(value: Decimal, up: bool) -> Decimal:
+    """Round to a valid US price tick (0.01 at/above $1, 0.0001 below), up or down."""
+    step = Decimal("0.01") if value >= 1 else Decimal("0.0001")
+    return value.quantize(step, rounding=ROUND_CEILING if up else ROUND_FLOOR)
 
 
 def _fields(message: str | None) -> dict[str, str]:
@@ -88,11 +99,19 @@ def _fields(message: str | None) -> dict[str, str]:
 
 
 def odno_of(row: OrderRow) -> str | None:
-    """KIS order number stored on the row (message 'ODNO=<odno>[;AVG=<avg>]'), or None."""
+    """KIS order number stored on the row (message 'ODNO=<odno>;ODT=<YYYYMMDD>[;AVG=<avg>]'), or None."""
     msg = row.message or ""
     if not msg.startswith("ODNO="):
         return None
     return _fields(msg).get("ODNO") or None
+
+
+def odt_of(row: OrderRow) -> str | None:
+    """KIS order date (YYYYMMDD, ORD_TZ) stored with the order number, or None."""
+    msg = row.message or ""
+    if not msg.startswith("ODNO="):
+        return None
+    return _fields(msg).get("ODT") or None
 
 
 def _avg_of(message: str | None) -> float | None:
@@ -112,8 +131,8 @@ def _sent_of(message: str | None) -> datetime | None:
     return aware_utc(ts)
 
 
-def _odno_msg(odno: str, avg: float | None) -> str:
-    return f"ODNO={odno}" + (f";AVG={avg!r}" if avg is not None else "")
+def _odno_msg(odno: str, odt: str, avg: float | None) -> str:
+    return f"ODNO={odno};ODT={odt}" + (f";AVG={avg!r}" if avg is not None else "")
 
 
 def _session_for(t: datetime) -> Session:
@@ -126,13 +145,15 @@ def _session_for(t: datetime) -> Session:
     return trading_session(previous_trading_day(d))
 
 
-def _ord_dt(t: time, sess: Session) -> datetime | None:
-    """Place a KST time of day inside the session window (a session spans two KST dates)."""
-    for d in (sess.open_kst.date(), sess.close_kst.date()):
-        dt = datetime.combine(d, t, tzinfo=KST)
-        if sess.open_kst - SESSION_MARGIN <= dt <= sess.close_kst + SESSION_MARGIN:
-            return dt
-    return None
+def _fill_dt(f: KisFill) -> datetime:
+    """Full order timestamp of a ccnl row (its own ord_dt + ord_tmd, in ORD_TZ)."""
+    d = datetime.strptime(f.ord_dt, "%Y%m%d").date()
+    return datetime.combine(d, f.ord_time, tzinfo=ORD_TZ)
+
+
+def _ccnl_dates(sess: Session) -> tuple[date, date]:
+    """ccnl date range (ORD_TZ calendar dates) covering exactly one session."""
+    return sess.open_kst.astimezone(ORD_TZ).date(), sess.close_kst.astimezone(ORD_TZ).date()
 
 
 def _guard_for(e: BaseException) -> str:
@@ -245,16 +266,19 @@ class KisBroker:
 
     # ------------------------------------------------------------ alerts
     def _alert(self, key: tuple, text: str) -> None:
-        """At most one alert per key per process; a failing notifier never breaks order handling."""
+        """At most one delivered alert per key per process; a failed send is retried on the next call.
+        A failing notifier never breaks order handling."""
         if key in self._alerted:
             return
-        self._alerted.add(key)
         if self._notifier is None:
+            self._alerted.add(key)
             return
         try:
             self._notifier.send(redact(text))
         except Exception as e:
             log.warning(redact(f"KIS alert failed: {type(e).__name__}"))
+            return
+        self._alerted.add(key)
 
     # ------------------------------------------------------------ order rows
     @staticmethod
@@ -373,14 +397,18 @@ class KisBroker:
         trip = check_quote(q.price, q.ts, now, q.prev_close)
         if trip:
             return self._reject(oid, trip.message, trip.code)
-        price = limit_price(side, q.price)
+        buy = side == "buy"
+        last = Decimal(str(q.price))
+        tick = Decimal(str(limit_price(side, q.price)))
         if intent.limit_price is not None:  # an explicit limit (e.g. rebuy): never pay more / take less
-            if (side == "buy" and q.price > intent.limit_price) or (side == "sell" and q.price < intent.limit_price):
-                return self._reject(oid, f"지정가 ${intent.limit_price} 미도달 (현재 ${q.price})",
-                                    "KIS_LIMIT_NOT_REACHED")
-            price = min(price, intent.limit_price) if side == "buy" else max(price, intent.limit_price)
+            cap = _tick(Decimal(str(intent.limit_price)), up=not buy)  # buy limit floored, sell limit ceiled
+            if (buy and last > cap) or (not buy and last < cap):
+                return self._reject(oid, f"지정가 ${cap} 미도달 (현재 ${q.price})", "KIS_LIMIT_NOT_REACHED")
+            tick = min(tick, cap) if buy else max(tick, cap)
+        price_str = str(_tick(tick, up=buy))  # already on a tick: this only fixes the decimals shown
+        price = float(price_str)  # exactly what is sent, checked and stored
         if price <= 0:
-            return self._reject(oid, f"지정가 계산 오류: {price}", "BAD_QUOTE")
+            return self._reject(oid, f"지정가 계산 오류: {price_str}", "BAD_QUOTE")
         if pre_send_check is not None:
             try:
                 refusal = pre_send_check(intent, price)
@@ -400,7 +428,7 @@ class KisBroker:
                                     "KIS_NO_POSITION")
             avg = pos.avg_price
         # commit 'sending' BEFORE the POST: a crash from here on can only ever become 'unknown'
-        sent = now.astimezone(timezone.utc)
+        sent = self._now().astimezone(timezone.utc)  # actual send time (the caller's now may be stale)
         with self._session_factory() as s:
             moved = s.execute(update(OrderRow).where(OrderRow.id == oid, OrderRow.status == "executing").values(
                 status="sending", limit_price=price, guard_code=None,
@@ -411,7 +439,7 @@ class KisBroker:
                 return self._result(s.get(OrderRow, oid))
         body = {
             "CANO": self.client.cano, "ACNT_PRDT_CD": self.client.acnt_prdt_cd, "OVRS_EXCG_CD": ex,
-            "PDNO": sym, "ORD_QTY": str(qty), "OVRS_ORD_UNPR": _price_str(price), "CTAC_TLNO": "",
+            "PDNO": sym, "ORD_QTY": str(qty), "OVRS_ORD_UNPR": price_str, "CTAC_TLNO": "",
             "MGCO_APTM_ODNO": "", "SLL_TYPE": "00" if side == "sell" else "", "ORD_SVR_DVSN_CD": "0",
             "ORD_DVSN": "00",
         }
@@ -426,8 +454,14 @@ class KisBroker:
             res = self._finish(oid, status="unknown")
         else:
             odno = parse_order_odno(data)
-            res = self._finish(oid, status="open", message=_odno_msg(odno, avg)) if odno else \
-                self._finish(oid, status="unknown")
+            if odno:
+                odt = parse_order_date(data) or sent.astimezone(ORD_TZ).strftime("%Y%m%d")
+                # logged before the DB write so the order number survives a failing write
+                log.info(redact(f"KIS order #{oid} accepted: ODNO={odno} ODT={odt} {t} {side} {qty} @ {price_str}"))
+                res = self._finish(oid, status="open", message=_odno_msg(odno, odt, avg))
+            else:
+                log.warning(redact(f"KIS order #{oid}: success answer without ODNO; outcome unknown"))
+                res = self._finish(oid, status="unknown")
         if res.guard == "KIS_UNKNOWN":
             self._alert_unknown(oid, t, side, qty)
         self.invalidate()
@@ -459,37 +493,33 @@ class KisBroker:
             "CTX_AREA_FK200": "", "CTX_AREA_NK200": "",
         }
 
-    @staticmethod
-    def _anchor(r: OrderRow) -> datetime:
-        """A time at or before the row's send: SENT for unknown rows, else creation time."""
-        sent = _sent_of(r.message) if r.status == "unknown" else None
-        return sent or aware_utc(r.created_at)
-
     def process_open_orders(self, now: datetime, allow_buys: bool = True) -> list[OrderResult]:
-        """One inquire-ccnl, then: record fills, finish orders, cancel expired remainders, reconcile unknowns.
+        """One inquire-ccnl over the current (or just-closed) session, then: record fills, finish orders,
+        cancel expired remainders, reconcile unknowns; after the session close + grace, finalise the
+        session's open/cancelling orders (KIS US orders are day orders).
 
+        The ccnl range always covers exactly one session (never widened for old rows: that would end in
+        page truncation and a permanent error). Orders it cannot cover become 'unknown' + manual alert.
         KIS is the truth for orders already sent, so fills are recorded whatever allow_buys says.
         A failing ccnl query raises (nothing changed). Returns results for rows that changed.
         """
         with self._order_lock:
             with self._session_factory() as s:
-                rows = s.execute(select(OrderRow).where(OrderRow.broker == self.name,
-                                                        OrderRow.status.in_(UNRESOLVED))).scalars().all()
-                if not rows:
+                if s.execute(select(OrderRow.id).where(OrderRow.broker == self.name,
+                                                       OrderRow.status.in_(UNRESOLVED))).first() is None:
                     return []
-                anchors = [self._anchor(r) for r in rows]
             cur = _session_for(now)
-            start = min([cur.open_kst.date()] + [_session_for(a).open_kst.date() for a in anchors if a])
-            raw = self.client.get_all(CCNL_PATH, self.client.tr(TR_CCNL),
-                                      self._ccnl_params(start.strftime("%Y%m%d"),
-                                                        cur.close_kst.date().strftime("%Y%m%d")),
+            start, end = _ccnl_dates(cur)
+            start_s, end_s = start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
+            raw = self.client.get_all(CCNL_PATH, self.client.tr(TR_CCNL), self._ccnl_params(start_s, end_s),
                                       list_key="output")
             fills = parse_fills(raw)
-            by_odno: dict[str, KisFill] = {}
+            by_key: dict[tuple[str, str], KisFill] = {}
             for f in fills:
-                if f.odno in by_odno:
-                    raise KisSchemaError("KIS ccnl lists the same odno twice")
-                by_odno[f.odno] = f
+                if (f.ord_dt, f.odno) in by_key:
+                    raise KisSchemaError("KIS ccnl lists the same order (date, odno) twice")
+                by_key[(f.ord_dt, f.odno)] = f
+            closed = now > cur.close_kst + UNKNOWN_GRACE
             alerts: list[tuple[tuple, str]] = []
             to_cancel: list[tuple[int, str, str, int]] = []
             changed: list[OrderResult] = []
@@ -498,19 +528,31 @@ class KisBroker:
                 rows = s.execute(select(OrderRow).where(OrderRow.broker == self.name,
                                                         OrderRow.status.in_(UNRESOLVED))
                                  .order_by(OrderRow.id)).scalars().all()
-                linked = {o for o in (odno_of(r) for r in s.execute(select(OrderRow).where(
-                    OrderRow.broker == self.name, OrderRow.message.like("ODNO=%"))).scalars()) if o}
+                linked: set[tuple[str, str]] = set()
+                linked_undated: set[str] = set()  # defensive: rows with an odno but no date exclude it everywhere
+                for lr in s.execute(select(OrderRow).where(OrderRow.broker == self.name,
+                                                           OrderRow.message.like("ODNO=%"))).scalars():
+                    o, d = odno_of(lr), odt_of(lr)
+                    if o and d:
+                        linked.add((d, o))
+                    elif o:
+                        linked_undated.add(o)
                 for r in rows:
                     before = (r.status, r.fill_qty)
                     if r.status == "unknown":
-                        self._reconcile_unknown(r, fills, linked, now, alerts)
-                    odno = odno_of(r)
-                    f = by_odno.get(odno) if odno and r.status in ("open", "cancelling") else None
-                    if f is not None:
-                        self._apply_fill(r, f, now, alerts)
-                        if (r.status == "open" and f.remaining_qty > 0 and r.expires_at is not None
-                                and naive_utc(now) > r.expires_at and is_market_open(now)):
-                            to_cancel.append((r.id, r.ticker, odno, f.remaining_qty))
+                        self._reconcile_unknown(r, fills, by_key, linked, linked_undated, cur, closed, alerts)
+                    if r.status in ("open", "cancelling"):
+                        odno, odt = odno_of(r), odt_of(r)
+                        f = by_key.get((odt, odno)) if odno and odt else None
+                        if f is not None:
+                            self._apply_fill(r, f, now, closed, alerts)
+                            if (r.status == "open" and f.remaining_qty > 0 and r.expires_at is not None
+                                    and naive_utc(now) > r.expires_at and is_market_open(now)):
+                                to_cancel.append((r.id, r.ticker, odno, f.remaining_qty))
+                        elif closed or not odno or not odt or odt < start_s:
+                            # its session is over (or not covered by this ccnl) and KIS never showed it
+                            r.status = "unknown"
+                            self._manual(r, alerts)
                     if (r.status, r.fill_qty) != before:
                         filled_changed = filled_changed or r.fill_qty != before[1]
                         changed.append(self._result(r))
@@ -525,40 +567,61 @@ class KisBroker:
                     changed = [c for c in changed if c.order_id != oid] + [res]
             return changed
 
-    def _reconcile_unknown(self, r: OrderRow, fills: list[KisFill], linked: set[str], now: datetime,
-                           alerts: list) -> None:
+    @staticmethod
+    def _manual(r: OrderRow, alerts: list) -> None:
+        alerts.append((("unknown_manual", r.id),
+                       f"⚠️ {r.ticker} {'매수' if r.side == 'buy' else '매도'} {r.qty}주 주문 #{r.id}: {MANUAL_MSG} "
+                       f"(이 종목 신규 주문 보류 유지)"))
+
+    def _reconcile_unknown(self, r: OrderRow, fills: list[KisFill], by_key: dict, linked: set,
+                           linked_undated: set, cur: Session, closed: bool, alerts: list) -> None:
+        odno, odt = odno_of(r), odt_of(r)
+        if odno and odt:  # an order we knew but lost track of: only its own (date, odno) brings it back
+            if (odt, odno) in by_key:
+                r.status = "open"
+            else:
+                self._manual(r, alerts)
+            return
         sent, sym = _sent_of(r.message), kis_symbol(r.ticker)
         if sent is None or sym is None:  # cannot match safely: stay unknown (ticker stays blocked)
-            alerts.append((("unknown_unmatchable", r.id),
-                           f"⚠️ {r.ticker} 응답 유실 주문 #{r.id}: 전송 시각 기록이 없어 자동 확인 불가 — 직접 확인 필요"))
+            self._manual(r, alerts)
             return
         sess = _session_for(sent)
+        if sess.open_kst != cur.open_kst:  # its session is not covered by this ccnl: never guess
+            self._manual(r, alerts)
+            return
         cands = []
         for f in fills:
-            if f.odno in linked or f.ticker != sym or f.side != r.side or f.ord_qty != r.qty:
+            if (f.is_amendment or (f.ord_dt, f.odno) in linked or f.odno in linked_undated
+                    or f.ticker != sym or f.side != r.side or f.ord_qty != r.qty):
                 continue
-            at = _ord_dt(f.ord_time, sess)
-            if at is not None and at >= sent - SEND_TIME_TOLERANCE:
+            if sent - SEND_TIME_TOLERANCE <= _fill_dt(f) <= sess.close_kst + SESSION_MARGIN:
                 cands.append(f)
         if len(cands) == 1:
-            r.status, r.message = "open", _odno_msg(cands[0].odno, _avg_of(r.message))
-            linked.add(cands[0].odno)
+            c = cands[0]
+            r.status, r.message = "open", _odno_msg(c.odno, c.ord_dt, _avg_of(r.message))
+            linked.add((c.ord_dt, c.odno))
             alerts.append((("unknown_adopted", r.id),
-                           f"ℹ️ {r.ticker} 응답 유실 주문 #{r.id}: 주문번호 {cands[0].odno}로 접수 확인"))
+                           f"ℹ️ {r.ticker} 응답 유실 주문 #{r.id}: 주문번호 {c.odno}({c.ord_dt})로 접수 확인"))
         elif len(cands) > 1:
             alerts.append((("unknown_ambiguous", r.id),
                            f"⚠️ {r.ticker} 응답 유실 주문 #{r.id}: 체결 조회에 맞는 후보가 {len(cands)}건이라 "
                            f"자동 연결하지 않음 — 직접 확인 필요 (이 종목 신규 주문 보류 유지)"))
-        elif now > sess.close_kst + UNKNOWN_GRACE:
-            r.status, r.message, r.guard_code = "rejected", NOT_RECEIVED_MSG, "KIS_NOT_RECEIVED"
-            alerts.append((("unknown_rejected", r.id),
-                           f"⚠️ {r.ticker} 응답 유실 주문 #{r.id}: 장 마감 후에도 체결 조회에 없어 미접수로 닫습니다"))
+        elif closed:
+            if AUTO_CLOSE_UNMATCHED:
+                r.status, r.message, r.guard_code = "rejected", NOT_RECEIVED_MSG, "KIS_NOT_RECEIVED"
+                alerts.append((("unknown_rejected", r.id),
+                               f"⚠️ {r.ticker} 응답 유실 주문 #{r.id}: 장 마감 후에도 체결 조회에 없어 미접수로 닫습니다"))
+            else:
+                self._manual(r, alerts)
 
-    def _apply_fill(self, r: OrderRow, f: KisFill, now: datetime, alerts: list) -> None:
+    def _apply_fill(self, r: OrderRow, f: KisFill, now: datetime, closed: bool, alerts: list) -> None:
         if f.ticker != kis_symbol(r.ticker) or f.side != r.side or f.ord_qty != r.qty:
+            # the stored link is wrong: never act on someone else's order
+            r.status = "unknown"
             alerts.append((("ccnl_mismatch", r.id),
                            f"⚠️ 주문 #{r.id} {r.ticker}: 체결 조회 내용이 주문과 다름 "
-                           f"(KIS {f.ticker} {f.side} {f.ord_qty}주) — 반영하지 않음, 직접 확인 필요"))
+                           f"(KIS {f.ticker} {f.side} {f.ord_qty}주) — 반영하지 않음. {MANUAL_MSG}"))
             return
         if f.filled_qty > 0:
             r.fill_qty, r.fill_price, r.commission = f.filled_qty, f.avg_price, 0.0
@@ -567,12 +630,10 @@ class KisBroker:
             avg = _avg_of(r.message)
             if r.side == "sell" and avg is not None:
                 r.realized_pnl = (f.avg_price - avg) * f.filled_qty
-        if f.remaining_qty > 0:
-            return
         if f.filled_qty >= r.qty:
             r.status = "filled"
-        elif r.status == "cancelling" or not is_market_open(now):
-            # cancel resolved, or the day order is over: keep only the filled part
+        elif (r.status == "cancelling" and f.remaining_qty == 0) or closed:
+            # cancel resolved, or the session (day order) is over: keep only the filled part
             r.status = "expired"
 
     def _cancel(self, oid: int, ticker: str, odno: str, remaining: int) -> OrderResult | None:

@@ -8,7 +8,8 @@ from kis_fake import (
     BALANCE_PATH, CANCEL_PATH, CCNL_PATH, ORDER_PATH, PRESENT_PATH, QUOTE_PATH, FakeKis, balance_body,
     ccnl_body, ccnl_row, order_body, order_error_body, present_balance_body, quote_body,
 )
-from stockbot.broker.kis import KisBroker, limit_price, odno_of
+import stockbot.broker.kis as kis_mod
+from stockbot.broker.kis import KisBroker, limit_price, odno_of, odt_of
 from stockbot.broker.kis_client import KisClient, KisError, KisSchemaError
 from stockbot.broker.kis_parse import parse_fills
 from stockbot.models import OrderRow
@@ -32,8 +33,8 @@ class Clock:
         return self.t
 
 
-def make(session_factory, name="kis_mock"):
-    clock = Clock()
+def make(session_factory, name="kis_mock", t0=None):
+    clock = Clock(NOW.timestamp() if t0 is None else t0)  # broker wall clock = test NOW unless given
     fake = FakeKis(now=clock)
     c = KisClient("mock", APP_KEY, "APPSECRET-1234567890", "12345678-01",
                   client=httpx.Client(transport=fake.transport), clock=clock, sleep=lambda s: None)
@@ -91,8 +92,48 @@ def test_place_sends_one_limit_order_with_exchange(session_factory):
     assert body["ORD_SVR_DVSN_CD"] == "0" and body["CTAC_TLNO"] == "" and body["MGCO_APTM_ODNO"] == ""
     assert calls[0].tr_id == "VTTT1002U"
     row = row_of(session_factory)
-    assert row.status == "open" and row.message == "ODNO=0000123" and odno_of(row) == "0000123"
+    assert row.status == "open" and row.message == "ODNO=0000123;ODT=20261202"
+    assert odno_of(row) == "0000123" and odt_of(row) == "20261202"  # KST date of the send
     assert row.limit_price == 188.19 and row.broker == "kis_mock"
+
+
+def test_order_date_taken_from_response_when_given(session_factory):
+    b, fake, _ = make(session_factory)
+    fake.set("POST", ORDER_PATH, body=order_body("0000123", ord_dt="20261201"))
+    b.place(intent(), NOW)
+    assert row_of(session_factory).message == "ODNO=0000123;ODT=20261201"
+
+
+def test_send_time_is_broker_clock_not_caller_now(session_factory):
+    b, fake, _ = make(session_factory, t0=(NOW + timedelta(minutes=2)).timestamp())
+    fake.fail_next(ORDER_PATH, "timeout")
+    b.place(intent(), NOW)
+    assert row_of(session_factory).message == f"SENT={(NOW + timedelta(minutes=2)).isoformat()}"
+
+
+def test_intent_limit_rounded_in_the_safe_direction(session_factory):
+    b, fake, _ = make(session_factory)
+    fake.set("GET", QUOTE_PATH, body=quote_body(last="187.00", base="186.00"))
+    seen = []
+    res = b.place(intent(key="r1", kind="rebuy").model_copy(update={"limit_price": 187.126}), NOW,
+                  pre_send_check=lambda i, p: seen.append(p))
+    assert res.status == "open"
+    assert fake.calls_to(ORDER_PATH)[0].body["OVRS_ORD_UNPR"] == "187.12"  # floored, never 187.13
+    assert row_of(session_factory, "r1").limit_price == 187.12 and seen == [187.12]
+    # last between the floored tick and the raw limit: refused, never sent at 187.13
+    fake.set("GET", QUOTE_PATH, body=quote_body(last="187.125", base="186.00"))
+    res = b.place(intent(key="r2", kind="rebuy").model_copy(update={"limit_price": 187.126}), NOW)
+    assert res.status == "rejected" and res.guard == "KIS_LIMIT_NOT_REACHED"
+    assert len(fake.calls_to(ORDER_PATH)) == 1
+
+
+def test_sub_dollar_intent_limit_uses_four_decimals(session_factory):
+    b, fake, _ = make(session_factory)
+    fake.set("GET", QUOTE_PATH, body=quote_body(last="0.999", base="1.0"))
+    res = b.place(intent(key="r1", kind="rebuy").model_copy(update={"limit_price": 0.99995}), NOW)
+    assert res.status == "open"
+    assert fake.calls_to(ORDER_PATH)[0].body["OVRS_ORD_UNPR"] == "0.9999"
+    assert row_of(session_factory, "r1").limit_price == 0.9999
 
 
 def test_place_is_idempotent(session_factory):
@@ -269,7 +310,7 @@ def test_sell_records_avg_and_realized_pnl(session_factory):
     call = fake.calls_to(ORDER_PATH)[0]
     assert call.tr_id == "VTTT1006U"
     assert call.body["SLL_TYPE"] == "00" and call.body["OVRS_ORD_UNPR"] == "186.31"  # floor(187.25 * 0.995)
-    assert row_of(session_factory, "s1").message == "ODNO=0000123;AVG=150.0"
+    assert row_of(session_factory, "s1").message == "ODNO=0000123;ODT=20261202;AVG=150.0"
     fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000123", side="sell", ord_qty=3, filled=3,
                                                         price="186.40")]))
     out = b.process_open_orders(NOW + timedelta(minutes=5))
@@ -296,8 +337,8 @@ def test_open_order_fills_from_ccnl(session_factory):
     call = fake.calls_to(CCNL_PATH)[0]
     assert call.tr_id == "VTTS3035R"
     p = call.params
-    # covers the whole session (two KST dates); an open row widens the start back to its creation session
-    assert p["ORD_END_DT"] == "20261202" and p["ORD_STRT_DT"] <= "20261201"
+    # exactly the session's two KST dates (open 23:30 Dec 1, close 06:00 Dec 2)
+    assert (p["ORD_STRT_DT"], p["ORD_END_DT"]) == ("20261201", "20261202")
     assert p["PDNO"] == "" and p["OVRS_EXCG_CD"] == "" and p["SLL_BUY_DVSN"] == "00"
     assert p["CCLD_NCCS_DVSN"] == "00" and p["SORT_SQN"] == "DS" and p["CANO"] == "12345678"
     row = row_of(session_factory)
@@ -313,7 +354,9 @@ def test_unknown_reconciled_from_ccnl(session_factory, filled, status):
     fake.fail_next(ORDER_PATH, "timeout")
     b.place(intent(), NOW)
     fake.set("GET", CCNL_PATH, body=ccnl_body([
-        ccnl_row("0000555", tmd="232000"),                          # before our send time
+        ccnl_row("0000555", ord_dt="20261201", tmd="232000"),       # before our send time
+        ccnl_row("0000554", ord_dt="20261201", tmd="013000"),       # previous session, after KST midnight
+        ccnl_row("0000553", tmd="000011", orgn_odno="0000700"),     # a cancel/amend row
         ccnl_row("0000556", side="sell", tmd="000011"),             # other side
         ccnl_row("0000557", ord_qty=2, tmd="000012"),               # other qty
         ccnl_row("0000558", pdno="MSFT", tmd="000013"),             # other ticker
@@ -325,6 +368,51 @@ def test_unknown_reconciled_from_ccnl(session_factory, filled, status):
     assert len(fake.calls_to(ORDER_PATH)) == 1
     p = fake.calls_to(CCNL_PATH)[0].params
     assert (p["ORD_STRT_DT"], p["ORD_END_DT"]) == ("20261201", "20261202")  # KST dates of open and close
+
+
+def test_previous_session_order_is_not_adopted(session_factory):
+    """I1: an after-midnight order of the previous session (KST date Dec 1, 01:30) must not be read as
+    Dec 2 01:30 and adopted by a lost order sent Dec 2 00:00 KST."""
+    b, fake, _ = make(session_factory)
+    fake.fail_next(ORDER_PATH, "timeout")
+    b.place(intent(), NOW)
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000554", ord_dt="20261201", tmd="013000")]))
+    b.process_open_orders(NOW + timedelta(hours=2))
+    row = row_of(session_factory)
+    assert row.status == "unknown" and odno_of(row) is None
+
+
+def test_amendment_row_is_not_adopted(session_factory):
+    b, fake, _ = make(session_factory)
+    fake.fail_next(ORDER_PATH, "timeout")
+    b.place(intent(), NOW)
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000553", tmd="000011", orgn_odno="0000700")]))
+    b.process_open_orders(NOW + timedelta(hours=2))
+    row = row_of(session_factory)
+    assert row.status == "unknown" and odno_of(row) is None
+
+
+def test_same_odno_on_another_date_is_a_different_order(session_factory):
+    """I2: odno is unique per date only."""
+    b, fake, _ = make(session_factory)
+    with session_factory() as s:  # an old, finished order that used odno 0000777 on another day
+        old = row_from_intent(intent(key="old"), "filled", False, "kis_mock")
+        old.message = "ODNO=0000777;ODT=20261127"
+        s.add(old)
+        s.commit()
+    b.place(intent(key="open1", ticker="MSFT"), NOW)            # open as 0000123 / 20261202
+    fake.fail_next(ORDER_PATH, "timeout")
+    b.place(intent(), NOW)                                       # AAPL lost
+    fake.set("GET", CCNL_PATH, body=ccnl_body([
+        ccnl_row("0000123", pdno="MSFT", ord_dt="20261201", tmd="013000", filled=1, price="400"),
+        ccnl_row("0000123", pdno="MSFT", tmd="000001"),           # ours: same odno, our date, unfilled
+        ccnl_row("0000777", tmd="000010"),                        # same odno as the old row, new date
+    ]))
+    b.process_open_orders(NOW + timedelta(hours=2))              # no duplicate-odno schema error
+    assert row_of(session_factory, "open1").status == "open"
+    assert row_of(session_factory, "open1").fill_qty is None
+    lost = row_of(session_factory)
+    assert lost.status == "open" and (odno_of(lost), odt_of(lost)) == ("0000777", "20261202")
 
 
 def test_unknown_ambiguous_stays_unknown_with_one_alert(session_factory):
@@ -354,7 +442,23 @@ def test_unknown_skips_odno_linked_to_another_row(session_factory):
     assert odno_of(row_of(session_factory, "second")) == "0000124"
 
 
-def test_unknown_unmatched_after_close_is_rejected_with_alert(session_factory):
+def test_unknown_unmatched_after_close_stays_unknown_with_manual_alert(session_factory):
+    b, fake, n = make(session_factory)
+    fake.fail_next(ORDER_PATH, "timeout")
+    b.place(intent(), NOW)
+    b.process_open_orders(NOW + timedelta(hours=1))
+    assert len(alerts(n, "수동 정리")) == 0                     # session still open: keep waiting
+    b.process_open_orders(AFTER_CLOSE)
+    b.process_open_orders(AFTER_CLOSE + timedelta(hours=1))
+    assert row_of(session_factory).status == "unknown"
+    assert len(alerts(n, "주문 결과 확인 불가 — 앱에서 확인 후 수동 정리 필요")) == 1
+    nxt = datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
+    assert b.place(intent(key="d2:add:AAPL"), nxt).guard == "KIS_UNKNOWN_PENDING"  # ticker stays blocked
+    assert len(fake.calls_to(ORDER_PATH)) == 1
+
+
+def test_unknown_unmatched_after_close_is_rejected_with_alert_when_enabled(session_factory, monkeypatch):
+    monkeypatch.setattr(kis_mod, "AUTO_CLOSE_UNMATCHED", True)
     b, fake, n = make(session_factory)
     fake.fail_next(ORDER_PATH, "timeout")
     b.place(intent(), NOW)
@@ -453,6 +557,89 @@ def test_cancel_rejected_keeps_open_and_retries(session_factory):
     assert len(alerts(n, "취소 실패")) == 1
 
 
+def test_partial_fill_finalised_after_close(session_factory):
+    b, fake, _ = make(session_factory)
+    b.place(intent(qty=3), NOW)
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000123", ord_qty=3, filled=1, price="188.00")]))
+    b.process_open_orders(NOW + timedelta(minutes=10))
+    assert row_of(session_factory).status == "open"
+    out = b.process_open_orders(AFTER_CLOSE)                     # day order over: keep the filled part
+    row = row_of(session_factory)
+    assert row.status == "expired" and row.fill_qty == 1 and row.fill_price == 188.0
+    assert [r.status for r in out] == ["expired"]
+    assert fake.calls_to(CANCEL_PATH) == []
+
+
+def test_partial_with_no_remainder_waits_for_close(session_factory):
+    b, fake, _ = make(session_factory)
+    b.place(intent(qty=3), NOW)
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000123", ord_qty=3, filled=1, price="188.00",
+                                                        remaining=0)]))
+    b.process_open_orders(NOW + timedelta(minutes=10))
+    assert row_of(session_factory).status == "open"              # mid-session: do not finalise early
+    b.process_open_orders(AFTER_CLOSE)
+    assert row_of(session_factory).status == "expired"
+
+
+def test_open_order_never_in_ccnl_becomes_unknown_after_close(session_factory):
+    b, fake, n = make(session_factory)
+    b.place(intent(), NOW)
+    b.process_open_orders(NOW + timedelta(hours=1))              # not seen yet, session open: wait
+    assert row_of(session_factory).status == "open"
+    b.process_open_orders(AFTER_CLOSE)
+    b.process_open_orders(AFTER_CLOSE + timedelta(hours=1))
+    row = row_of(session_factory)
+    assert row.status == "unknown" and odno_of(row) == "0000123"
+    assert len(alerts(n, "수동 정리")) == 1
+    nxt = datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
+    assert b.place(intent(key="d2:add:AAPL"), nxt).guard == "KIS_UNKNOWN_PENDING"
+
+
+def test_ccnl_range_does_not_grow_across_days(session_factory):
+    b, fake, n = make(session_factory)
+    b.place(intent(key="o1"), NOW)                               # open, Dec 1 session
+    fake.fail_next(ORDER_PATH, "timeout")
+    b.place(intent(key="u1", ticker="MSFT"), NOW)                # unknown, Dec 1 session
+    later = datetime(2026, 12, 3, 15, 0, tzinfo=UTC)             # Thu 10:00 ET, bot was down meanwhile
+    b.process_open_orders(later)
+    p = fake.calls_to(CCNL_PATH)[-1].params
+    assert (p["ORD_STRT_DT"], p["ORD_END_DT"]) == ("20261203", "20261204")
+    assert row_of(session_factory, "o1").status == "unknown"    # its session is not covered: manual
+    assert row_of(session_factory, "u1").status == "unknown"
+    assert len(alerts(n, "수동 정리")) == 2
+    b.process_open_orders(later + timedelta(days=1))
+    p = fake.calls_to(CCNL_PATH)[-1].params
+    assert (p["ORD_STRT_DT"], p["ORD_END_DT"]) == ("20261204", "20261205")
+
+
+def test_ccnl_mismatch_marks_unknown(session_factory):
+    b, fake, _ = make(session_factory)
+    b.place(intent(), NOW)
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000123", ord_qty=5, filled=5, price="188")]))
+    b.process_open_orders(NOW + timedelta(minutes=5))
+    row = row_of(session_factory)
+    assert row.status == "unknown" and row.fill_qty is None
+
+
+def test_failed_alert_is_retried(session_factory):
+    b, fake, _ = make(session_factory)
+
+    class Flaky:
+        def __init__(self):
+            self.fail, self.sent = True, []
+
+        def send(self, text, buttons=None):
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("telegram down")
+            self.sent.append(text)
+    b._notifier = flaky = Flaky()
+    b.place(intent(key="k1", ticker="BRK.B"), NOW)               # alert fails
+    b.place(intent(key="k2", ticker="BRK.B"), NOW)               # retried and delivered
+    b.place(intent(key="k3", ticker="BRK.B"), NOW)               # delivered once only
+    assert len(flaky.sent) == 1
+
+
 def test_ccnl_failure_raises_and_changes_nothing(session_factory):
     b, fake, _ = make(session_factory)
     b.place(intent(), NOW)
@@ -478,6 +665,8 @@ def test_reads_only_this_broker(session_factory):
     {"odno": ""}, {"pdno": None}, {"sll_buy_dvsn_cd": "03"}, {"ft_ord_qty": "x"}, {"ft_ccld_qty": "1.5"},
     {"nccs_qty": "-1"}, {"ord_tmd": "25:00"}, {"ft_ccld_qty": "2", "ft_ord_qty": "1"},
     {"ft_ccld_qty": "1", "ft_ccld_unpr3": "0"},
+    {"ft_ord_qty": "1", "ft_ccld_qty": "1", "ft_ccld_unpr3": "5", "nccs_qty": "1"},  # filled + remaining > qty
+    {"ord_dt": ""}, {"ord_dt": "2026-12-02"}, {"ord_dt": "20261332"},
 ])
 def test_parse_fills_rejects_garbled_rows(patch):
     row = {**ccnl_row("0000123"), **patch}
@@ -490,3 +679,8 @@ def test_parse_fills_reads_fields():
     assert (f.odno, f.ticker, f.side, f.ord_qty, f.filled_qty, f.avg_price, f.remaining_qty) == \
         ("0000123", "AAPL", "sell", 3, 2, 10.5, 1)
     assert (f.ord_time.hour, f.ord_time.minute, f.ord_time.second) == (0, 15, 2)
+    assert f.ord_dt == "20261202" and f.is_amendment is False
+    [g] = parse_fills([ccnl_row("0000124", orgn_odno="0000123")])
+    assert g.is_amendment is True
+    [h] = parse_fills([{**ccnl_row("0000125"), "rvse_cncl_dvsn": "02"}])
+    assert h.is_amendment is True
