@@ -1,9 +1,33 @@
 import { Link } from "react-router-dom";
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import type { Dashboard as Dash } from "../api";
+import type { Dashboard as Dash, DebateValue } from "../api";
 import { pct, usd } from "../components";
 
 const cssVar = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+/** Does rebuttal help? The same graded debates, judged by the round-0 vote vs. the final decision. */
+function DebateValuePanel({ v }: { v: DebateValue }) {
+  const tone = (x: number | null) => (x === null ? "" : x >= 0 ? "up" : "down");
+  return (
+    <>
+      <h2>토론 효과</h2>
+      <div className="panel rows">
+        {v.n === 0 ? (
+          <p className="muted" style={{ margin: 0 }}>아직 채점된 토론이 없어요. 토론 후 5거래일이 지나면 채워져요.</p>
+        ) : (
+          <>
+            <div className="row"><span>채점된 토론</span><span className="num">{v.n}건 · 반박으로 결론이 바뀐 토론 {v.changed}건</span></div>
+            <div className="row"><span>1라운드 독립 투표대로 했다면</span><span className={`num ${tone(v.vote_avg_ret)}`}>평균 {pct(v.vote_avg_ret ?? 0)}</span></div>
+            <div className="row"><span>반박 후 최종 결론</span><span className={`num ${tone(v.debate_avg_ret)}`}>평균 {pct(v.debate_avg_ret ?? 0)}</span></div>
+            {v.changed > 0 && (
+              <div className="row"><span>결론이 바뀐 토론</span><span className="num">토론이 나음 {v.debate_better} · 투표가 나음 {v.vote_better}</span></div>
+            )}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
 
 export default function Dashboard({ dash }: { dash: Dash | null; refresh: () => void }) {
   if (!dash) return <p className="muted" style={{ marginTop: 24 }}>불러오는 중…</p>;
@@ -68,6 +92,8 @@ export default function Dashboard({ dash }: { dash: Dash | null; refresh: () => 
         <div className="row"><span>이번 달 AI 비용</span><span className={`num ${costRatio >= 0.8 ? "down" : ""}`}>{usd(dash.cost.spend)} / {usd(dash.cost.cap)}</span></div>
         <div className="row"><span>고점 대비</span><span className="num">{pct(dash.peak_equity ? dash.equity / dash.peak_equity - 1 : 0)}</span></div>
       </div>
+
+      {dash.debate_value && <DebateValuePanel v={dash.debate_value} />}
     </>
   );
 }

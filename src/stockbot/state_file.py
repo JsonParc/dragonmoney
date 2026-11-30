@@ -24,6 +24,7 @@ TABLES: dict[str, type] = {
     "seat_scores": m.SeatScore,
     "score_events": m.ScoreEvent,
     "decisions": m.DecisionRow,
+    "debate_grades": m.DebateGradeRow,
     "debates": m.DebateRow,
     "opinions": m.OpinionRow,
     "equity_snapshots": m.EquitySnapshot,

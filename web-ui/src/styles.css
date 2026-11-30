@@ -132,6 +132,12 @@ p { margin: 0 0 10px; }
 .opinion .who.chart { color: var(--chart); }
 .opinion .who.news { color: var(--news); }
 .opinion p { font-size: 0.9375rem; margin: 4px 0 0; }
+/* argument cards a seat cited (evidence / own risks / rebuttals) */
+.cards { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.card { font-size: 0.6875rem; font-weight: 600; letter-spacing: 0.02em; padding: 2px 7px; border-radius: 6px;
+  background: color-mix(in srgb, var(--line) 70%, transparent); color: var(--ink); white-space: nowrap; }
+.card.risk { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.card.counter { background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); }
 
 .modal-back { position: fixed; inset: 0; background: rgb(0 0 0 / 0.45); display: grid; place-items: end center; z-index: 30; }
 .modal { width: 100%; max-width: 480px; background: var(--surface); border-radius: var(--radius-lg) var(--radius-lg) 0 0; padding: 20px 16px calc(20px + env(safe-area-inset-bottom)); }

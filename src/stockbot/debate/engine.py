@@ -58,6 +58,7 @@ class DebateResult(BaseModel):
     invalid_seats: list[str]
     referee_summary: str
     held: bool = False
+    first_direction: Direction | None = None  # round-0 independent weighted vote, before any rebuttal
 
 
 def _coerce(body: OpinionBody, held: bool) -> OpinionBody:
@@ -104,6 +105,7 @@ class DebateEngine:
         rounds = [self._round(ctx, 0, [])]
         quorum = self._quorum(rounds[0])
         direction, shares = direction_vote(rounds[0], weights)
+        first_direction = direction if quorum else None
         pos = [team_position(rounds[0], weights, t) for t in {s.team for s in self.seats}]
         agreed = quorum and direction is not None and len(set(pos)) == 1 and pos[0] is not None
         if not agreed:
@@ -133,7 +135,8 @@ class DebateEngine:
         return DebateResult(ticker=ctx.ticker, as_of=ctx.as_of, kind=ctx.kind, rounds=rounds, direction=direction,
                             shares=shares, resolved=resolved, deadlock=deadlock,
                             persuasion=detect_persuasion(rounds[0], final, direction), invalid_seats=invalid,
-                            referee_summary=summary, held=ctx.holding is not None)
+                            referee_summary=summary, held=ctx.holding is not None,
+                            first_direction=first_direction)
 
 
 def save_result(session, result: DebateResult) -> int:

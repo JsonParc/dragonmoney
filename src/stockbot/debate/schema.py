@@ -4,6 +4,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field, field_validator
 
+from stockbot.debate.cards import MAX_CARDS, MAX_COUNTERS, MAX_RISKS, clean_cards, norm_card
+
 
 class Team(StrEnum):
     CHART = "chart"
@@ -37,6 +39,27 @@ DIRECTION_OF: dict[Action, Direction] = {
 }
 
 
+class CounterCard(BaseModel):
+    """A rebuttal: which seat's card is being answered, and with which card."""
+
+    target: str
+    card: str
+    counter: str
+
+
+def _clean_counters(values) -> list[dict]:
+    if not isinstance(values, list):
+        return []
+    out = []
+    for v in values:
+        if not isinstance(v, dict) or not isinstance(v.get("target"), str):
+            continue
+        card, counter = norm_card(v.get("card")), norm_card(v.get("counter"))
+        if card and counter:
+            out.append({"target": v["target"].strip(), "card": card, "counter": counter})
+    return out[:MAX_COUNTERS]
+
+
 class OpinionBody(BaseModel):
     """The JSON object every seat must return."""
 
@@ -50,11 +73,30 @@ class OpinionBody(BaseModel):
     switch_to: str | None = None
     rationale: str
     evidence: list[str] = []
+    cards: list[str] = []              # evidence cards (debate/cards.py vocabulary)
+    counters: list[CounterCard] = []   # rebuttals of other seats' cards
+    risks: list[str] = []              # biggest risks to this seat's own view, as cards
 
     @field_validator("action", mode="before")
     @classmethod
     def _upper(cls, v):
         return v.strip().upper() if isinstance(v, str) else v
+
+    # bad or unknown cards are dropped, never fatal: the opinion itself stays valid
+    @field_validator("cards", mode="before")
+    @classmethod
+    def _cards(cls, v):
+        return clean_cards(v, MAX_CARDS)
+
+    @field_validator("risks", mode="before")
+    @classmethod
+    def _risks(cls, v):
+        return clean_cards(v, MAX_RISKS)
+
+    @field_validator("counters", mode="before")
+    @classmethod
+    def _counters(cls, v):
+        return _clean_counters(v)
 
 
 class Opinion(OpinionBody):

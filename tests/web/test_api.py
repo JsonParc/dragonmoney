@@ -49,6 +49,7 @@ def test_login_then_dashboard(authed):
     body = authed.get("/api/dashboard").json()
     assert body["mode"]["broker"] == "paper" and "cost" in body and body["pending_count"] >= 1
     assert body["equity_curve"] and body["equity_curve"][-1]["date"] == SESSION.isoformat()
+    assert {"n", "changed", "debate_better", "vote_avg_ret", "debate_avg_ret"} <= set(body["debate_value"])
 
 
 def test_lockout(client):

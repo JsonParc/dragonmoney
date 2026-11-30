@@ -153,6 +153,7 @@ class DailyCycle:
         held = list(d.broker.positions())
         self._refresh(session_date, now, held)
         d.scoreboard.grade_due(session_date, d.prices.close_on)
+        d.scoreboard.fill_horizons(session_date, d.prices.close_on)
         mkt = PriceMarket(d.prices, session_date)
         pf = portfolio_view(d, mkt)
 

@@ -27,6 +27,7 @@ def dashboard(deps, now: datetime) -> dict:
         "failing": deps.health.failing(),
         "cost": {"spend": deps.budget.month_spend(now), "cap": cfg.cost.monthly_cap_usd, "state": deps.budget.state(now)},
         "equity_curve": curve,
+        "debate_value": deps.scoreboard.debate_value(),
     }
 
 

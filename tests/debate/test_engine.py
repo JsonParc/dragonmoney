@@ -96,3 +96,17 @@ def test_fundamentals_only_shown_to_fundamental_seat():
     assert "PER 28.4배" in seat_prompt(SEATS["news_fundamental"], c, 0, []).user
     assert "PER 28.4배" not in seat_prompt(SEATS["news_news"], c, 0, []).user
     assert "PER 28.4배" not in seat_prompt(SEATS["chart_trend"], c, 0, []).user
+
+
+def test_first_direction_is_round0_vote_before_rebuttal():
+    script = {**{c: [body("BUY")] * 3 for c in CHART}, "news_news": [body("BUY")] + [body("SELL")] * 2,
+              **{n: [body("SELL")] * 3 for n in NEWS if n != "news_news"}}
+    held = PositionView(ticker="NVDA", qty=10, avg_price=90, last_price=100)
+    res = engine(scripted_router(script)).run(ctx(holding=held), W1)
+    # round 0: 5 of 8 buy (independent vote = buy_side), but teams disagree -> rebuttal -> deadlock
+    assert res.first_direction == Direction.BUY_SIDE and res.direction is None
+
+
+def test_first_direction_none_without_quorum():
+    res = engine(scripted_router({s: [LLMError("down")] for s in SEAT_IDS})).run(ctx(), W1)
+    assert res.first_direction is None

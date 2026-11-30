@@ -4,6 +4,7 @@ import json
 import re
 from typing import TYPE_CHECKING
 
+from stockbot.debate.cards import vocabulary_text
 from stockbot.debate.schema import Opinion, OpinionBody, Team
 from stockbot.debate.seats import Seat
 from stockbot.llm.base import LLMRequest
@@ -18,6 +19,9 @@ _RULES = """규칙:
 - SELL_REBUY(지금 팔고 싸게 되사기)는 rebuy_price(되살 가격)를 반드시 넣는다. expected_drop_pct(예상 하락률, 음수)도 넣는다.
 - SWITCH(팔고 다른 종목 매수)는 switch_to(티커)를 반드시 넣는다.
 - 상대 팀의 논리가 더 설득력 있으면 입장을 바꿔도 된다. 결과가 맞았을 때만 설득 보너스가 주어지고, 틀린 쪽으로 설득하면 감점된다.
+- cards: 판단 근거 카드 1~5개. risks: 내 판단이 틀릴 수 있는 가장 큰 이유 카드 1~3개. 둘 다 아래 카드 목록의 코드만 쓴다.
+- counters: 반박 라운드에서 다른 좌석의 카드를 반박할 때 [{{"target": "좌석ID", "card": "상대 카드", "counter": "반박 카드"}}].
+- rationale은 1~2문장으로 짧게.
 - 출력은 설명 없이 JSON 객체 하나만. 스키마:
 {schema}"""
 
@@ -40,7 +44,8 @@ def _anon(text: str, ticker: str, as_of_iso: str) -> str:
 def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinion]) -> LLMRequest:
     allowed = _HELD_ACTIONS if ctx.holding else _NEW_ACTIONS
     system = (f"너는 미국 주식 매매 토론에 참여한 {'차트팀' if seat.team == Team.CHART else '뉴스팀'}의 "
-              f"'{seat.role_ko}'다.\n{seat.persona}\n\n" + _RULES.format(allowed=allowed, schema=_schema()))
+              f"'{seat.role_ko}'다.\n{seat.persona}\n\n" + _RULES.format(allowed=allowed, schema=_schema())
+              + "\n\n카드 목록:\n" + vocabulary_text())
     lines = [f"종목: {ctx.ticker} ({ctx.sector})", f"기준일: {ctx.as_of.isoformat()}", f"현재가: {ctx.last_price:.2f}",
              f"토론 종류: {'긴급 토론' if ctx.kind == 'emergency' else '정기 토론'}"]
     if ctx.product_note:
@@ -75,7 +80,8 @@ def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinio
         for o in prior:
             team = "차트팀" if o.team == Team.CHART else "뉴스팀"
             status = "" if o.valid else " (무효)"
-            lines.append(f"- {o.seat_id} ({team}){status}: {o.action} 확신 {o.confidence:.2f} — {o.rationale}")
+            cards = f" [카드 {', '.join(o.cards)}]" if o.cards else ""
+            lines.append(f"- {o.seat_id} ({team}){status}: {o.action} 확신 {o.confidence:.2f}{cards} — {o.rationale}")
         lines.append("상대 팀 근거를 검토하고 최종 입장을 JSON으로 다시 제출하라.")
     user = "\n".join(lines)
     if ctx.anonymize:

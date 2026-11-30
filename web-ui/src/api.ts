@@ -41,6 +41,12 @@ export type Dashboard = {
   equity: number; cash: number; peak_equity: number; budget_usd: number; positions: Position[]; mode: Mode;
   pending_count: number; failing: string[]; cost: { spend: number; cap: number; state: string };
   equity_curve: { date: string; equity: number; spy: number | null }[];
+  debate_value?: DebateValue;
+};
+/** Round-0 independent vote vs. the final decision, on graded debates (does rebuttal help?). */
+export type DebateValue = {
+  n: number; changed: number; debate_better: number; vote_better: number;
+  vote_avg_ret: number | null; debate_avg_ret: number | null;
 };
 export type DebateItem = {
   id: number; ticker: string; as_of: string; kind: string; direction: string | null; deadlock: boolean;
@@ -49,6 +55,7 @@ export type DebateItem = {
 export type Opinion = {
   seat_id: string; team: "chart" | "news"; round: number; action: string; confidence: number; rationale: string;
   valid: boolean; rebuy_price?: number | null; expected_drop_pct?: number | null;
+  cards?: string[]; risks?: string[]; counters?: { target: string; card: string; counter: string }[];
 };
 export type DebateDetail = {
   id: number; ticker: string; as_of: string; kind: string; rounds: Opinion[][]; direction: string | null;

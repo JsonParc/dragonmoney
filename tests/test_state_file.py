@@ -17,7 +17,7 @@ def trained():
     d = make_deps()
     DailyCycle(d).post_close(SESSION, NOW)
     cfg = d.runtime(); cfg.risk.stop_loss_pct = -0.11; cfg.rules_paper.allow_etf = True; d.save_runtime(cfg)
-    d.scoreboard.record_debate(1, _deadlock(d), 100)  # changes seat weights
+    d.scoreboard.record_debate(1, _deadlock(d), 100)  # invalid seat -> changes seat weights
     return d
 
 
@@ -26,13 +26,15 @@ def _deadlock(d):
     from stockbot.debate.schema import Direction, PersuasionRecord
     return DebateResult(ticker="X", as_of=SESSION, kind="regular", rounds=[[]], direction=None,
                         shares={x: 0.0 for x in Direction}, resolved=None, deadlock=True,
-                        persuasion=PersuasionRecord(), invalid_seats=[], referee_summary="")
+                        persuasion=PersuasionRecord(), invalid_seats=["chart_trend"], referee_summary="")
 
 
 def test_export_has_state_and_views(trained):
     f = export_state(trained, T)
     assert f["format"] == FORMAT and f["version"] == 1 and f["exported_at"]
-    assert {"runtime", "seat_scores", "debates", "opinions", "equity_snapshots", "paper_cash"} <= set(f["state"])
+    assert {"runtime", "seat_scores", "debates", "opinions", "equity_snapshots", "paper_cash",
+            "debate_grades"} <= set(f["state"])
+    assert "debate_value" in f["views"]["dashboard"]
     v = f["views"]
     assert {"dashboard", "debates", "debate_details", "news", "scoreboard", "settings"} <= set(v)
     assert v["debates"] and str(v["debates"][0]["id"]) in v["debate_details"]
@@ -55,7 +57,8 @@ def test_roundtrip_into_fresh_bot(trained):
     summary = import_state(fresh, f)
     assert summary["debates"] == len(f["state"]["debates"]) > 0
     assert fresh.runtime().risk.stop_loss_pct == -0.11 and fresh.runtime().rules_paper.allow_etf
-    assert fresh.scoreboard.weights() == trained.scoreboard.weights()
+    assert fresh.scoreboard.weights() == trained.scoreboard.weights() != {s: 1.0 for s in trained.scoreboard.seat_ids}
+    assert summary["debate_grades"] == len(f["state"]["debate_grades"]) > 0
     assert fresh.broker.cash() == pytest.approx(trained.broker.cash())
 
 

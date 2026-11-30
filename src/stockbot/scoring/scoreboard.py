@@ -11,9 +11,11 @@ from stockbot.config import DebateConfig
 from stockbot.debate.engine import DebateResult
 from stockbot.debate.schema import DIRECTION_OF, Direction
 from stockbot.market_calendar import add_trading_days, trading_days_between
-from stockbot.models import DecisionRow, ScoreEvent, SeatScore
+from stockbot.models import DebateGradeRow, DecisionRow, ScoreEvent, SeatScore
 
 Outcome = Literal["correct", "wrong", "neutral"]
+HORIZONS = (1, 3, 5, 10, 20)
+BENCHMARK = "SPY"
 
 
 def grade(direction: Direction, ret: float, cfg: DebateConfig) -> Outcome:
@@ -22,6 +24,31 @@ def grade(direction: Direction, ret: float, cfg: DebateConfig) -> Outcome:
     if direction == Direction.SELL_SIDE:
         return "correct" if ret < -cfg.neutral_threshold else "wrong" if ret > cfg.neutral_threshold else "neutral"
     return "correct" if abs(ret) <= cfg.hold_band else "wrong"
+
+
+def points(direction: Direction, ret: float, cfg: DebateConfig) -> float:
+    """Individual points for one call, scaled by how big the move was (a 0.5% hit is not worth a 20% hit).
+
+    BUY/SELL side: |ret| / magnitude_ref, capped. HOLD correct: a fixed hold_band / magnitude_ref
+    (sitting out a flat market is worth about as much as catching a hold_band-sized move).
+    HOLD wrong: penalised by the size of the move it sat out."""
+    outcome = grade(direction, ret, cfg)
+    if outcome == "neutral":
+        return 0.0
+    if direction == Direction.HOLD and outcome == "correct":
+        size = cfg.hold_band / cfg.magnitude_ref
+    else:
+        size = min(cfg.magnitude_cap, abs(ret) / cfg.magnitude_ref)
+    return round(cfg.individual_point * size * (1 if outcome == "correct" else -1), 4)
+
+
+def realized(direction: str | None, ret: float) -> float:
+    """Return a call would have earned: long on buy_side, avoided move on sell_side, 0 for hold / no trade."""
+    if direction == Direction.BUY_SIDE.value:
+        return ret
+    if direction == Direction.SELL_SIDE.value:
+        return -ret
+    return 0.0
 
 
 def update_weight(ema: float, delta: float, cfg: DebateConfig) -> tuple[float, float]:
@@ -57,21 +84,24 @@ class Scoreboard:
             s.merge(row)
 
     def record_debate(self, debate_id: int, result: DebateResult, ref_price: float) -> int | None:
-        deltas: list[tuple[str, float, str]] = []
-        if result.deadlock:
-            deltas += [(seat, -self.cfg.deadlock_penalty, "deadlock") for seat in self.seat_ids]
-        deltas += [(seat, -self.cfg.invalid_penalty, "invalid") for seat in result.invalid_seats]
+        # a deadlock is only penalised at grading time, and only if not trading turned out wrong
+        deltas = [(seat, -self.cfg.invalid_penalty, "invalid") for seat in result.invalid_seats]
+        final_dirs = {o.seat_id: DIRECTION_OF[o.action].value for o in result.rounds[-1] if o.valid}
         with self._sf() as s:
             self._apply(s, debate_id, deltas)
+            if final_dirs:
+                s.add(DebateGradeRow(debate_id=debate_id, ticker=result.ticker, as_of=result.as_of, ref_price=ref_price,
+                                     first_direction=result.first_direction.value if result.first_direction else None,
+                                     final_direction=result.direction.value if result.direction else None,
+                                     deadlock=result.deadlock, seat_directions=final_dirs, graded=False))
             decision_id = None
             if result.direction is not None:
-                final = {o.seat_id: DIRECTION_OF[o.action].value for o in result.rounds[-1] if o.valid}
                 team_of = {o.seat_id: o.team.value for o in result.rounds[-1]}
                 row = DecisionRow(debate_id=debate_id, ticker=result.ticker, as_of=result.as_of,
                                   direction=result.direction.value, ref_price=ref_price, graded=False,
                                   persuading_team=(result.persuasion.persuading_team.value
                                                    if result.persuasion.persuading_team else None),
-                                  seat_directions=final, seat_teams=team_of)
+                                  seat_directions=final_dirs, seat_teams=team_of)
                 s.add(row)
                 s.flush()
                 decision_id = row.id
@@ -79,20 +109,47 @@ class Scoreboard:
         return decision_id
 
     def grade_due(self, as_of: date, close_on: Callable[[str, date], float]) -> list[int]:
+        """Grade every debate whose horizon has passed. Returns the graded decision ids."""
         h = self.cfg.grading_horizon_days
         graded: list[int] = []
         with self._sf() as s:
-            due = [d for d in s.execute(select(DecisionRow).where(DecisionRow.graded.is_(False))).scalars()
-                   if trading_days_between(d.as_of, as_of) >= h]
-            for d in due:
-                exit_price = close_on(d.ticker, add_trading_days(d.as_of, h))
-                ret = exit_price / d.ref_price - 1 if d.ref_price else 0.0
+            def due(model):
+                return [r for r in s.execute(select(model).where(model.graded.is_(False))).scalars()
+                        if trading_days_between(r.as_of, as_of) >= h]
+
+            def move(r) -> float | None:
+                try:
+                    exit_price = close_on(r.ticker, add_trading_days(r.as_of, h))
+                except Exception:  # noqa: BLE001 — missing data: leave ungraded, retry next day
+                    return None
+                return exit_price / r.ref_price - 1 if r.ref_price else 0.0
+
+            def individual(seat_directions: dict, ret: float) -> list[tuple[str, float, str]]:
+                out = []
+                for seat, sd in (seat_directions or {}).items():
+                    pts = points(Direction(sd), ret, self.cfg)
+                    if pts:
+                        out.append((seat, pts, "individual"))
+                return out
+
+            for g in due(DebateGradeRow):
+                ret = move(g)
+                if ret is None:
+                    continue
+                deltas = individual(g.seat_directions, ret)
+                if g.deadlock and abs(ret) > self.cfg.hold_band:  # sitting out was wrong
+                    deltas += [(seat, -self.cfg.deadlock_penalty, "deadlock") for seat in self.seat_ids]
+                self._apply(s, g.debate_id, deltas)
+                g.graded, g.ret = True, ret
+            s.flush()
+            has_grade_row = set(s.execute(select(DebateGradeRow.debate_id)).scalars())
+            for d in due(DecisionRow):
+                ret = move(d)
+                if ret is None:
+                    continue
                 outcome = grade(Direction(d.direction), ret, self.cfg)
-                deltas: list[tuple[str, float, str]] = []
-                for seat, sd in (d.seat_directions or {}).items():
-                    o = grade(Direction(sd), ret, self.cfg)
-                    if o != "neutral":
-                        deltas.append((seat, self.cfg.individual_point * (1 if o == "correct" else -1), "individual"))
+                # rows written before debate_grades existed still carry the individual grading
+                deltas = [] if d.debate_id in has_grade_row else individual(d.seat_directions, ret)
                 if d.persuading_team and outcome != "neutral":
                     pts = self.cfg.bonus if outcome == "correct" else -self.cfg.persuasion_penalty
                     deltas += [(seat, pts, "persuasion") for seat, t in (d.seat_teams or {}).items()
@@ -102,6 +159,51 @@ class Scoreboard:
                 graded.append(d.id)
             s.commit()
         return graded
+
+    def fill_horizons(self, as_of: date, close_on: Callable[[str, date], float]) -> int:
+        """Record multi-horizon, benchmark and path data for every debate as the days pass.
+
+        Missing prices never raise: that row is simply retried on a later day. Returns rows touched."""
+        touched = 0
+        with self._sf() as s:
+            rows = s.execute(select(DebateGradeRow).where(DebateGradeRow.horizons_done.is_(False))).scalars().all()
+            for r in rows:
+                elapsed = trading_days_between(r.as_of, as_of)
+                if elapsed < 1 or not r.ref_price:
+                    continue
+                try:
+                    hz, bz = dict(r.horizons or {}), dict(r.bench_horizons or {})
+                    bench0 = close_on(BENCHMARK, r.as_of)
+                    for k in HORIZONS:
+                        if k <= elapsed and str(k) not in hz:
+                            day = add_trading_days(r.as_of, k)
+                            hz[str(k)] = close_on(r.ticker, day) / r.ref_price - 1
+                            bz[str(k)] = close_on(BENCHMARK, day) / bench0 - 1
+                    done = elapsed >= HORIZONS[-1]
+                    if done:
+                        path = [close_on(r.ticker, add_trading_days(r.as_of, k)) / r.ref_price - 1
+                                for k in range(1, HORIZONS[-1] + 1)]
+                except Exception:  # noqa: BLE001 — data gaps must not break the daily cycle
+                    continue
+                r.horizons, r.bench_horizons = hz, bz
+                if done:
+                    r.max_up, r.max_down, r.horizons_done = max(path), min(path), True
+                touched += 1
+            s.commit()
+        return touched
+
+    def debate_value(self) -> dict:
+        """Does rebuttal help? Compare the round-0 independent vote with the final decision on graded debates."""
+        with self._sf() as s:
+            rows = s.execute(select(DebateGradeRow).where(DebateGradeRow.graded.is_(True))).scalars().all()
+        pairs = [(realized(r.first_direction, r.ret), realized(r.final_direction, r.ret), r) for r in rows]
+        changed = [(v, d) for v, d, r in pairs if r.first_direction != r.final_direction]
+        n = len(pairs)
+        return {"n": n, "changed": len(changed),
+                "debate_better": sum(1 for v, d in changed if d > v),
+                "vote_better": sum(1 for v, d in changed if v > d),
+                "vote_avg_ret": sum(v for v, _, _ in pairs) / n if n else None,
+                "debate_avg_ret": sum(d for _, d, _ in pairs) / n if n else None}
 
     def summary_text(self) -> str:
         w = self.weights()

@@ -133,6 +133,29 @@ class DecisionRow(Base):
     seat_teams: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class DebateGradeRow(Base):
+    """One row per debate (decided or not) so every seat's final call gets graded against the real move."""
+    __tablename__ = "debate_grades"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    debate_id: Mapped[int] = mapped_column(Integer, index=True)
+    ticker: Mapped[str] = mapped_column(String)
+    as_of: Mapped[_date] = mapped_column(Date)
+    ref_price: Mapped[float] = mapped_column(Float)
+    first_direction: Mapped[str | None] = mapped_column(String, nullable=True)  # round-0 independent vote
+    final_direction: Mapped[str | None] = mapped_column(String, nullable=True)  # None = no trade
+    deadlock: Mapped[bool] = mapped_column(Boolean, default=False)
+    seat_directions: Mapped[dict] = mapped_column(JSON, default=dict)
+    graded: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    ret: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # research data (not used for scoring yet): returns after 1/3/5/10/20 trading days, the same for SPY
+    # (so excess return = horizons[k] - bench_horizons[k]), and the best/worst close within 20 days
+    horizons: Mapped[dict] = mapped_column(JSON, default=dict)
+    bench_horizons: Mapped[dict] = mapped_column(JSON, default=dict)
+    max_up: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_down: Mapped[float | None] = mapped_column(Float, nullable=True)
+    horizons_done: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+
 class SeatScore(Base):
     __tablename__ = "seat_scores"
     seat_id: Mapped[str] = mapped_column(String, primary_key=True)

@@ -1,6 +1,20 @@
 import { useParams } from "react-router-dom";
-import { api, type DebateDetail as Detail } from "../api";
+import { api, type DebateDetail as Detail, type Opinion } from "../api";
 import { ACTION_KO, DebateFloor, SEAT_KO, VoteBar, useLoad } from "../components";
+
+function Cards({ o }: { o: Opinion }) {
+  const cards = o.cards ?? [], risks = o.risks ?? [], counters = o.counters ?? [];
+  if (!cards.length && !risks.length && !counters.length) return null;
+  return (
+    <div className="cards">
+      {cards.map((c) => <span className="card" key={c}>{c}</span>)}
+      {risks.map((c) => <span className="card risk" key={`r-${c}`} title="스스로 꼽은 위험">⚠ {c}</span>)}
+      {counters.map((c, i) => (
+        <span className="card counter" key={`c-${i}`}>{SEAT_KO[c.target] ?? c.target}의 {c.card} → {c.counter}</span>
+      ))}
+    </div>
+  );
+}
 
 export default function DebateDetail() {
   const { id } = useParams();
@@ -35,6 +49,7 @@ export default function DebateDetail() {
           <div className="opinion" key={o.seat_id}>
             <div className={`who ${o.team}`}>{SEAT_KO[o.seat_id] ?? o.seat_id} · {ACTION_KO[o.action] ?? o.action} <span className="muted num">확신 {Math.round(o.confidence * 100)}%</span></div>
             <p>{o.valid ? o.rationale : "응답 실패로 기권 처리됐어요."}</p>
+            {o.valid && <Cards o={o} />}
           </div>
         ))}
       </div>
