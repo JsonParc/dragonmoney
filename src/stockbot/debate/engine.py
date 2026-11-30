@@ -43,6 +43,7 @@ class DebateContext(BaseModel):
     anonymize: bool = False
     product_note: str | None = None
     fundamentals_digest: list[str] = []
+    regime: dict[str, str] = {}  # multi-axis market-regime tags known at decision time (recorded, not acted on)
 
 
 class DebateResult(BaseModel):
@@ -82,7 +83,7 @@ class DebateEngine:
         self.now_fn = now_fn
 
     def _ask(self, seat: Seat, ctx: DebateContext, rnd: int, prior: list[Opinion]) -> Opinion:
-        req = seat_prompt(seat, ctx, rnd, prior)
+        req = seat_prompt(seat, ctx, rnd, prior, horizon=self.cfg.grading_horizon_days)
         try:
             body, resp = complete_json(self.router, seat.seat_id, req, OpinionBody, self.now_fn())
         except LLMError:
@@ -140,7 +141,7 @@ class DebateEngine:
                             referee_summary=summary, held=ctx.holding is not None,
                             first_direction=first_direction,
                             meta={"prompt_version": prompt_version(), "debate_config": self.cfg.model_dump(),
-                                  "weights": dict(weights)})
+                                  "weights": dict(weights), "regime": dict(ctx.regime)})
 
 
 def save_result(session, result: DebateResult) -> int:

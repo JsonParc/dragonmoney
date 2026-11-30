@@ -155,6 +155,10 @@ class DebateGradeRow(Base):
     max_up: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_down: Mapped[float | None] = mapped_column(Float, nullable=True)
     horizons_done: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    held: Mapped[bool] = mapped_column(Boolean, default=False)  # position held when debated (cost depends on it)
+    regime: Mapped[dict] = mapped_column(JSON, default=dict)   # multi-axis tags known at decision time
+    scoring_version: Mapped[str | None] = mapped_column(String, nullable=True)  # docs/scoring-changelog.md
+    net: Mapped[dict] = mapped_column(JSON, default=dict)  # cost-aware edge per seat / decision (recorded only)
 
 
 class SeatScore(Base):

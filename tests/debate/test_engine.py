@@ -129,3 +129,20 @@ def test_result_records_prompt_and_config_version():
     res = engine(scripted_router({s: [body("BUY")] for s in SEAT_IDS})).run(ctx(), W1)
     assert res.meta["prompt_version"] == prompt_version() and len(prompt_version()) == 12
     assert res.meta["debate_config"]["max_rebuttal_rounds"] == 2 and res.meta["weights"] == W1
+
+
+def test_prompt_states_grading_horizon():
+    assert "5거래일" in seat_prompt(SEATS["chart_trend"], ctx(), 0, [], horizon=5).system
+
+
+def test_engine_passes_configured_horizon_to_every_seat():
+    from stockbot.config import DebateConfig
+
+    r = scripted_router({s: [body("BUY")] for s in SEAT_IDS})
+    engine(r, DebateConfig(grading_horizon_days=7)).run(ctx(), W1)
+    assert all("7거래일" in c.system for s in SEAT_IDS for c in r.chains[s][0].calls)
+
+
+def test_regime_copied_into_result_meta():
+    res = engine(scripted_router({s: [body("BUY")] for s in SEAT_IDS})).run(ctx(regime={"trend": "UPTREND"}), W1)
+    assert res.meta["regime"] == {"trend": "UPTREND"}

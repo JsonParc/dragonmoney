@@ -84,6 +84,7 @@ class DebateConfig(BaseModel):
     individual_point: float = 1.0
     magnitude_ref: float = 0.03   # a 3% move over the grading horizon = 1 individual point
     magnitude_cap: float = 3.0    # one call never earns/loses more than this many points
+    cost_one_way: float = 0.003   # commission 0.25% + slippage 0.05% per side (paper broker); for net scores
     bonus: float = 2.0
     persuasion_penalty: float = 2.0
     deadlock_penalty: float = 1.0

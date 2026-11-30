@@ -234,3 +234,35 @@ def test_debate_value_includes_equal_weight_control(board):
     board.grade_due(date(2024, 6, 10), close_on=lambda t, d: 103.0)
     v = board.debate_value()
     assert v["equal_avg_ret"] == pytest.approx(0.03) and v["equal_differs"] == 0
+
+
+def test_net_edge_depends_on_action_and_holding():
+    from stockbot.scoring.scoreboard import net_edge
+
+    cfg = DebateConfig()  # cost_one_way 0.3% (commission 0.25% + slippage 0.05%)
+    assert net_edge(Direction.BUY_SIDE, False, 0.0055, cfg) == pytest.approx(-0.0005)  # right direction, loses after costs
+    assert net_edge(Direction.HOLD, False, 0.05, cfg) == 0.0      # not held, no trade: no cost, no gain
+    assert net_edge(Direction.HOLD, True, -0.05, cfg) == 0.0      # baseline is "keep what you have"
+    assert net_edge(Direction.SELL_SIDE, True, -0.03, cfg) == pytest.approx(0.027)   # avoided 3%, paid one sale
+    assert net_edge(Direction.BUY_SIDE, True, 0.01, cfg) == pytest.approx(0.004)     # add: round trip on the add
+    assert net_edge(Direction.SELL_SIDE, False, -0.03, cfg) == 0.0  # nothing to sell: no trade
+
+
+def test_grade_row_records_net_scores_without_changing_directional_points(board, session_factory):
+    from stockbot.scoring.scoreboard import SCORING_VERSION
+
+    board.record_debate(1, persuaded_result(), 100)
+    board.grade_due(date(2024, 6, 10), close_on=lambda t, d: 103.0)
+    with session_factory() as s:
+        g = s.query(DebateGradeRow).one()
+    assert g.scoring_version == SCORING_VERSION and g.held is False
+    assert g.net["seats"]["chart_trend"] == pytest.approx(0.024) and g.net["seats"]["news_case"] == 0.0
+    assert g.net["final"] == pytest.approx(0.024) and g.net["cost_one_way"] == pytest.approx(0.003)
+    assert 1.0 in {e.delta for e in board_events(board, "chart_trend") if e.reason == "individual"}
+
+
+def test_regime_tags_stored_on_grade_row(board, session_factory):
+    res = persuaded_result().model_copy(update={"meta": {"regime": {"trend": "UPTREND", "volume": "NORMAL"}}})
+    board.record_debate(1, res, 100)
+    with session_factory() as s:
+        assert s.query(DebateGradeRow).one().regime == {"trend": "UPTREND", "volume": "NORMAL"}

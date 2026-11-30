@@ -119,7 +119,22 @@ def build_context(deps, ticker: str, as_of: date, kind: str, holding: PositionVi
                          chart_signals=[s.text for s in sigs], indicator_summary=summary, chart_png=png,
                          news_digest=news_lines, macro_digest=macro_digest(deps, as_of),
                          scoreboard_text=deps.scoreboard.summary_text(), product_note=note,
-                         fundamentals_digest=_fundamentals(deps, ticker, etf))
+                         fundamentals_digest=_fundamentals(deps, ticker, etf),
+                         regime=_regime(deps, bars, as_of, clusters))
+
+
+def _regime(deps, bars, as_of: date, clusters) -> dict[str, str]:
+    """Regime tags from bars up to `as_of` and the news visible at decision time (never later data)."""
+    from stockbot.signals.regime import regime_tags
+
+    try:
+        spy = deps.prices.get_bars("SPY", as_of, 260)
+    except Exception:  # noqa: BLE001 — tags are research data; never block a debate
+        spy = bars.iloc[0:0]
+    try:
+        return regime_tags(bars, spy, [getattr(c, "tags", []) or [] for c in clusters])
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def utc(ts: datetime) -> datetime:

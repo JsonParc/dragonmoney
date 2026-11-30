@@ -15,6 +15,7 @@ from stockbot.market_calendar import add_trading_days, trading_days_between
 from stockbot.models import DebateGradeRow, DecisionRow, ScoreEvent, SeatScore
 
 Outcome = Literal["correct", "wrong", "neutral"]
+SCORING_VERSION = "v3"  # history: docs/scoring-changelog.md
 HORIZONS = (1, 3, 5, 10, 20)
 BENCHMARK = "SPY"
 
@@ -41,6 +42,20 @@ def points(direction: Direction, ret: float, cfg: DebateConfig) -> float:
     else:
         size = min(cfg.magnitude_cap, abs(ret) / cfg.magnitude_ref)
     return round(cfg.individual_point * size * (1 if outcome == "correct" else -1), 4)
+
+
+def net_edge(direction: Direction, held: bool, ret: float, cfg: DebateConfig) -> float:
+    """What following this call earns over the horizon after trading costs, versus doing nothing.
+
+    Costs depend on the action and the position: a buy pays a round trip (in now, out later); selling a
+    held position pays one sale and avoids the move; holding, or "selling" what is not held, trades nothing.
+    Recorded next to the directional points for analysis; it does not move seat weights."""
+    c = cfg.cost_one_way
+    if direction == Direction.BUY_SIDE:
+        return ret - 2 * c
+    if direction == Direction.SELL_SIDE and held:
+        return -ret - c
+    return 0.0
 
 
 def realized(direction: str | None, ret: float) -> float:
@@ -97,7 +112,9 @@ class Scoreboard:
                                      first_direction=result.first_direction.value if result.first_direction else None,
                                      final_direction=result.direction.value if result.direction else None,
                                      equal_direction=equal.value if equal else None,
-                                     deadlock=result.deadlock, seat_directions=final_dirs, graded=False))
+                                     deadlock=result.deadlock, seat_directions=final_dirs, graded=False,
+                                     held=result.held, regime=dict(result.meta.get("regime") or {}),
+                                     scoring_version=SCORING_VERSION))
             decision_id = None
             if result.direction is not None:
                 team_of = {o.seat_id: o.team.value for o in result.rounds[-1]}
@@ -145,6 +162,7 @@ class Scoreboard:
                     deltas += [(seat, -self.cfg.deadlock_penalty, "deadlock") for seat in self.seat_ids]
                 self._apply(s, g.debate_id, deltas)
                 g.graded, g.ret = True, ret
+                g.net = self._net(g, ret)
             s.flush()
             has_grade_row = set(s.execute(select(DebateGradeRow.debate_id)).scalars())
             for d in due(DecisionRow):
@@ -163,6 +181,14 @@ class Scoreboard:
                 graded.append(d.id)
             s.commit()
         return graded
+
+    def _net(self, g: DebateGradeRow, ret: float) -> dict:
+        def edge(d: str | None) -> float:
+            return round(net_edge(Direction(d), bool(g.held), ret, self.cfg), 6) if d else 0.0
+
+        return {"seats": {seat: edge(d) for seat, d in (g.seat_directions or {}).items()},
+                "final": edge(g.final_direction), "first": edge(g.first_direction),
+                "equal": edge(g.equal_direction), "cost_one_way": self.cfg.cost_one_way}
 
     def fill_horizons(self, as_of: date, close_on: Callable[[str, date], float]) -> int:
         """Record multi-horizon, benchmark and path data for every debate as the days pass.

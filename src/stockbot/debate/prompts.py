@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 _RULES = """규칙:
 - 반드시 아래 행동 중 하나를 고른다. "모르겠다", 기권, 판단 보류는 허용되지 않는다. 보유 유지(HOLD)를 고를 때도 근거를 댄다.
 - 허용 행동: {allowed}
+- 판단 기준 기간: 지금부터 {horizon}거래일 뒤의 가격으로 채점된다. 두 팀 모두 같은 기준이다. 더 긴 전망은 이 기간에 미칠 영향으로만 반영한다.
 - size_pct: BUY/ADD는 투입금 대비 비중(0~1), TRIM은 보유 수량 중 매도 비율(0~1).
 - SELL_REBUY(지금 팔고 싸게 되사기)는 rebuy_price(되살 가격)를 반드시 넣는다. expected_drop_pct(예상 하락률, 음수)도 넣는다.
 - SWITCH(팔고 다른 종목 매수)는 switch_to(티커)를 반드시 넣는다.
@@ -53,10 +54,10 @@ def _anon(text: str, ticker: str, as_of_iso: str) -> str:
     return re.sub(r"\b(19|20)\d{2}-\d{2}-\d{2}\b", "D일 전후", text)
 
 
-def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinion]) -> LLMRequest:
+def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinion], horizon: int = 5) -> LLMRequest:
     allowed = _HELD_ACTIONS if ctx.holding else _NEW_ACTIONS
     system = (f"너는 미국 주식 매매 토론에 참여한 {'차트팀' if seat.team == Team.CHART else '뉴스팀'}의 "
-              f"'{seat.role_ko}'다.\n{seat.persona}\n\n" + _RULES.format(allowed=allowed, schema=_schema())
+              f"'{seat.role_ko}'다.\n{seat.persona}\n\n" + _RULES.format(allowed=allowed, schema=_schema(), horizon=horizon)
               + "\n\n카드 목록:\n" + vocabulary_text())
     lines = [f"종목: {ctx.ticker} ({ctx.sector})", f"기준일: {ctx.as_of.isoformat()}", f"현재가: {ctx.last_price:.2f}",
              f"토론 종류: {'긴급 토론' if ctx.kind == 'emergency' else '정기 토론'}"]
