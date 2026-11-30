@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, time
 
 from stockbot.broker.base import Quote
 from stockbot.broker.kis_client import KisSchemaError
@@ -59,3 +60,74 @@ def parse_usd_cash(body: dict) -> float:
                 raise KisSchemaError("KIS USD row missing frcr_dncl_amt_2")
             return _num(r["frcr_dncl_amt_2"], "frcr_dncl_amt_2")
     raise KisSchemaError("KIS present-balance response has no USD row")
+
+
+def parse_order_odno(body: dict) -> str | None:
+    """Order number from a successful order/cancel response (output.ODNO), or None when absent."""
+    out = body.get("output")
+    if not isinstance(out, dict):
+        return None
+    odno = out.get("ODNO")
+    if not isinstance(odno, str) or not odno.strip():
+        return None
+    return odno.strip()
+
+
+@dataclass(frozen=True)
+class KisFill:
+    """One inquire-ccnl row: an order of today with its cumulative fill state."""
+    odno: str
+    ticker: str          # KIS symbol (pdno)
+    side: str            # "buy" | "sell"
+    ord_qty: int
+    filled_qty: int
+    avg_price: float     # average fill price; 0.0 when nothing filled
+    remaining_qty: int   # not yet filled and still live (0 once done / cancelled)
+    ord_time: time       # order time of day, KST
+
+
+_SIDES = {"01": "sell", "02": "buy"}
+
+
+def _int(v, what: str) -> int:
+    x = _num(v, what)
+    if x < 0 or x != int(x):
+        raise KisSchemaError(f"KIS response field {what} is not a non-negative integer")
+    return int(x)
+
+
+def _tmd(v) -> time:
+    s = str(v or "").strip()
+    if len(s) != 6 or not s.isdigit():
+        raise KisSchemaError("KIS ccnl field ord_tmd is not HHMMSS")
+    try:
+        return time(int(s[:2]), int(s[2:4]), int(s[4:]))
+    except ValueError:
+        raise KisSchemaError("KIS ccnl field ord_tmd is not a valid time") from None
+
+
+def parse_fills(rows: list[dict]) -> list[KisFill]:
+    out: list[KisFill] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            raise KisSchemaError("KIS ccnl row is not an object")
+        for k in ("odno", "pdno", "sll_buy_dvsn_cd", "ft_ord_qty", "ft_ccld_qty", "nccs_qty", "ord_tmd"):
+            if r.get(k) in (None, ""):
+                raise KisSchemaError(f"KIS ccnl row missing {k}")
+        side = _SIDES.get(str(r["sll_buy_dvsn_cd"]).strip())
+        if side is None:
+            raise KisSchemaError("KIS ccnl row has an unknown sll_buy_dvsn_cd")
+        ord_qty = _int(r["ft_ord_qty"], "ft_ord_qty")
+        filled = _int(r["ft_ccld_qty"], "ft_ccld_qty")
+        remaining = _int(r["nccs_qty"], "nccs_qty")
+        if filled > ord_qty or remaining > ord_qty:
+            raise KisSchemaError("KIS ccnl row has filled/remaining above the order quantity")
+        avg = 0.0
+        if filled > 0:
+            avg = _num(r.get("ft_ccld_unpr3"), "ft_ccld_unpr3")
+            if avg <= 0:
+                raise KisSchemaError("KIS ccnl row has fills without a positive price")
+        out.append(KisFill(odno=str(r["odno"]).strip(), ticker=str(r["pdno"]).strip(), side=side,
+                           ord_qty=ord_qty, filled_qty=filled, avg_price=avg, remaining_qty=remaining,
+                           ord_time=_tmd(r["ord_tmd"])))
+    return out

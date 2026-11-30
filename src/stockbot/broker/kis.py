@@ -1,23 +1,152 @@
-"""KIS (Korea Investment & Securities) US-stock broker: read side (quote, positions, cash, check)."""
+"""KIS (Korea Investment & Securities) US-stock broker.
+
+Read side: quote, positions, cash, check. Order side: place (limit orders only), ccnl sync, cancel on
+expiry, lost-response reconciliation.
+
+Order row status machine (rows with broker == self.name):
+    staged/executing (claimed) -> sending (committed BEFORE the POST) -> open | rejected | unknown
+    open -> filled | cancelling -> expired/filled
+    unknown -> open/filled (adopted from ccnl) | rejected ("미접수 확인", after its session closed)
+An order whose outcome is unknown is NEVER re-sent, and blocks new orders on its ticker.
+"""
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Callable
 
-from stockbot.broker.base import Quote
-from stockbot.broker.kis_client import KisClient, KisError
-from stockbot.broker.kis_parse import parse_positions, parse_quote, parse_usd_cash
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+
+from stockbot.broker.base import OrderResult, Quote
+from stockbot.broker.kis_client import (
+    KisApiError, KisAuthError, KisClient, KisError, KisRateLimited, KisSchemaError, KisTimeout,
+)
+from stockbot.broker.kis_parse import (
+    KisFill, parse_fills, parse_order_odno, parse_positions, parse_quote, parse_usd_cash,
+)
 from stockbot.broker.kis_symbols import kis_symbol, order_exchange, quote_exchange
+from stockbot.market_calendar import (
+    KST, NY, Session, is_market_open, is_trading_day, previous_trading_day, trading_session,
+)
+from stockbot.models import OrderRow
+from stockbot.orders_store import aware_utc, naive_utc, row_from_intent
+from stockbot.risk.guards import FillRecord, check_quote
 from stockbot.risk.portfolio import PositionView
+from stockbot.risk.rules import OrderIntent
 from stockbot.secrets_filter import redact
 from stockbot.settings_store import set_kv
+
+log = logging.getLogger(__name__)
 
 QUOTE_PATH = "/uapi/overseas-price/v1/quotations/price"
 BALANCE_PATH = "/uapi/overseas-stock/v1/trading/inquire-balance"
 PRESENT_PATH = "/uapi/overseas-stock/v1/trading/inquire-present-balance"
+ORDER_PATH = "/uapi/overseas-stock/v1/trading/order"
+CANCEL_PATH = "/uapi/overseas-stock/v1/trading/order-rvsecncl"
+CCNL_PATH = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
+TR_BUY, TR_SELL, TR_CANCEL, TR_CCNL = "TTTT1002U", "TTTT1006U", "TTTT1004U", "TTTS3035R"
 CACHE_TTL_S = 30.0
+
+UNKNOWN_MSG = "응답 유실 — 확인 중"
+NOT_RECEIVED_MSG = "미접수 확인"
+UNRESOLVED = ("open", "cancelling", "unknown")
+FILL_STATUSES = ("filled", "expired", "open", "cancelling")
+# KIS stamps ord_tmd with its own clock; allow a little skew against our send time
+SEND_TIME_TOLERANCE = timedelta(seconds=30)
+# ccnl may lag right after the close: wait a bit before declaring an unknown order "not received"
+UNKNOWN_GRACE = timedelta(minutes=15)
+# window around a session used to place an HHMMSS ord_tmd on the right KST calendar date
+SESSION_MARGIN = timedelta(hours=1)
+
+
+def limit_price(side: str, last: float) -> float:
+    """Marketable limit: buy ceil(last x 1.005), sell floor(last x 0.995); 2 decimals (4 below $1)."""
+    if side not in ("buy", "sell"):
+        raise ValueError(f"side must be buy or sell, got {side!r}")
+    buy = side == "buy"
+    raw = Decimal(str(last)) * (Decimal("1.005") if buy else Decimal("0.995"))
+    step = Decimal("0.01") if raw >= 1 else Decimal("0.0001")
+    return float(raw.quantize(step, rounding=ROUND_CEILING if buy else ROUND_FLOOR))
+
+
+def _price_str(price: float) -> str:
+    d = Decimal(str(price))
+    return str(d.quantize(Decimal("0.01") if d >= 1 else Decimal("0.0001")))
+
+
+def _fields(message: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in (message or "").split(";"):
+        k, sep, v = part.partition("=")
+        if sep and k.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
+def odno_of(row: OrderRow) -> str | None:
+    """KIS order number stored on the row (message 'ODNO=<odno>[;AVG=<avg>]'), or None."""
+    msg = row.message or ""
+    if not msg.startswith("ODNO="):
+        return None
+    return _fields(msg).get("ODNO") or None
+
+
+def _avg_of(message: str | None) -> float | None:
+    v = _fields(message).get("AVG")
+    try:
+        return float(v) if v else None
+    except ValueError:
+        return None
+
+
+def _sent_of(message: str | None) -> datetime | None:
+    v = _fields(message).get("SENT")
+    try:
+        ts = datetime.fromisoformat(v) if v else None
+    except ValueError:
+        return None
+    return aware_utc(ts)
+
+
+def _odno_msg(odno: str, avg: float | None) -> str:
+    return f"ODNO={odno}" + (f";AVG={avg!r}" if avg is not None else "")
+
+
+def _session_for(t: datetime) -> Session:
+    """The latest US session that opened at or before t."""
+    d = t.astimezone(NY).date()
+    if is_trading_day(d):
+        s = trading_session(d)
+        if t >= s.open_kst:
+            return s
+    return trading_session(previous_trading_day(d))
+
+
+def _ord_dt(t: time, sess: Session) -> datetime | None:
+    """Place a KST time of day inside the session window (a session spans two KST dates)."""
+    for d in (sess.open_kst.date(), sess.close_kst.date()):
+        dt = datetime.combine(d, t, tzinfo=KST)
+        if sess.open_kst - SESSION_MARGIN <= dt <= sess.close_kst + SESSION_MARGIN:
+            return dt
+    return None
+
+
+def _guard_for(e: BaseException) -> str:
+    if isinstance(e, KisAuthError):
+        return "KIS_AUTH"
+    if isinstance(e, KisSchemaError):
+        return "KIS_SCHEMA"
+    if isinstance(e, KisRateLimited):
+        return "KIS_RATE"
+    if isinstance(e, KisTimeout):
+        return "KIS_TIMEOUT"
+    if isinstance(e, KisApiError):
+        return "KIS_API"
+    return "KIS_ERROR"
 
 
 @dataclass
@@ -42,6 +171,8 @@ class KisBroker:
         self._lock = threading.Lock()
         self._pos_cache: tuple[float, dict[str, PositionView]] | None = None
         self._cash_cache: tuple[float, float] | None = None
+        self._order_lock = threading.RLock()  # one order-side operation at a time in this process
+        self._alerted: set[tuple] = set()
 
     def _t(self) -> float:
         return self._now().timestamp()
@@ -111,3 +242,374 @@ class KisBroker:
             set_kv(s, "kis_check_ok", {"env": self.name, "at": now.isoformat()})
             s.commit()
         return CheckReport(ok=True, lines=lines, at=now)
+
+    # ------------------------------------------------------------ alerts
+    def _alert(self, key: tuple, text: str) -> None:
+        """At most one alert per key per process; a failing notifier never breaks order handling."""
+        if key in self._alerted:
+            return
+        self._alerted.add(key)
+        if self._notifier is None:
+            return
+        try:
+            self._notifier.send(redact(text))
+        except Exception as e:
+            log.warning(redact(f"KIS alert failed: {type(e).__name__}"))
+
+    # ------------------------------------------------------------ order rows
+    @staticmethod
+    def _result(r: OrderRow) -> OrderResult:
+        msg, guard = r.message or "", r.guard_code
+        if r.status in ("staged", "executing", "sending"):
+            status = "deferred"
+        elif r.status == "unknown":
+            status, msg, guard = "deferred", UNKNOWN_MSG, "KIS_UNKNOWN"
+        elif r.status == "cancelling":
+            status = "open"
+        else:
+            status = r.status
+        return OrderResult(status=status, fill_price=r.fill_price, fill_qty=r.fill_qty or 0, order_id=r.id,
+                           ticker=r.ticker, side=r.side, message=msg, guard=guard)
+
+    def _claim(self, intent: OrderIntent) -> int | None:
+        """Atomically move the order to 'executing' (compare-and-set). Returns the row id if we own it."""
+        with self._session_factory() as s:
+            row = s.execute(select(OrderRow).where(
+                OrderRow.idempotency_key == intent.idempotency_key)).scalar_one_or_none()
+            if row is None:
+                row = row_from_intent(intent, "executing", False, self.name)
+                s.add(row)
+                try:
+                    s.commit()
+                except IntegrityError:
+                    return None
+                return row.id
+            res = s.execute(update(OrderRow).where(OrderRow.id == row.id, OrderRow.status == "staged")
+                            .values(status="executing", broker=self.name))
+            s.commit()
+            return row.id if res.rowcount == 1 else None
+
+    def _finish(self, oid: int, **values) -> OrderResult:
+        with self._session_factory() as s:
+            row = s.get(OrderRow, oid)
+            for k, v in values.items():
+                setattr(row, k, v)
+            s.commit()
+            return self._result(row)
+
+    def _reject(self, oid: int, message: str, guard: str | None) -> OrderResult:
+        return self._finish(oid, status="rejected", message=redact(message), guard_code=guard)
+
+    # ------------------------------------------------------------ place
+    def place(self, intent: OrderIntent, now: datetime,
+              pre_send_check: Callable[[OrderIntent, float], str | tuple[str, str] | None] | None = None,
+              ) -> OrderResult:
+        """Send one limit order for this intent, at most once ever (idempotency key + 'sending' commit).
+
+        pre_send_check(intent, price) runs right before the POST with the final limit price; a returned
+        reason string (or a (guard, reason) tuple) refuses the order and nothing is sent.
+        """
+        with self._order_lock:
+            oid = self._claim(intent)
+            if oid is None:
+                with self._session_factory() as s:
+                    row = s.execute(select(OrderRow).where(
+                        OrderRow.idempotency_key == intent.idempotency_key)).scalar_one()
+                    return self._result(row)
+            try:
+                return self._place_claimed(oid, intent, now, pre_send_check)
+            except Exception as e:  # never leave the row 'executing'/'sending' behind
+                log.error(redact(f"KIS place failed for order #{oid}: {type(e).__name__}: {e}"))
+                return self._fail_safe(oid, e)
+
+    def _fail_safe(self, oid: int, e: Exception) -> OrderResult:
+        unknown = False
+        with self._session_factory() as s:
+            row = s.get(OrderRow, oid)
+            if row.status == "executing":  # 'sending' is committed before any POST: nothing was sent
+                row.status, row.guard_code = "rejected", _guard_for(e)
+                row.message = redact(f"주문 처리 오류 (미전송): {type(e).__name__}: {e}")
+            elif row.status == "sending":  # the POST may have gone out: never re-send, reconcile instead
+                row.status, unknown = "unknown", True
+            s.commit()
+            res = self._result(row)
+            ticker, side, qty = row.ticker, row.side, row.qty
+        if unknown:
+            self._alert_unknown(oid, ticker, side, qty)
+        return res
+
+    def _alert_unknown(self, oid: int, ticker: str, side: str, qty: int) -> None:
+        side_ko = "매수" if side == "buy" else "매도"
+        self._alert(("unknown", oid), f"⚠️ {ticker} {side_ko} {qty}주 주문 #{oid}: 응답 유실 — 다시 보내지 않고 "
+                                      f"체결 조회로 확인합니다. 확인될 때까지 이 종목 신규 주문 보류")
+
+    def _place_claimed(self, oid: int, intent: OrderIntent, now: datetime, pre_send_check) -> OrderResult:
+        t, side, qty = intent.ticker, intent.side, intent.qty
+        with self._session_factory() as s:
+            row = s.get(OrderRow, oid)
+            stored = (row.ticker, row.side, row.qty)
+        if stored != (t, side, qty):  # the stored order is the one we answer for: never send something else
+            return self._reject(oid, f"주문 내용 불일치 (저장 {stored}, 요청 {(t, side, qty)})", "KIS_INTENT_MISMATCH")
+        if not is_market_open(now):  # no reservation orders: retry on a later run, nothing sent
+            return self._finish(oid, status="staged", message="장이 닫혀 있어 주문 보류")
+        with self._session_factory() as s:
+            blocking = s.execute(select(OrderRow.id).where(
+                OrderRow.broker == self.name, OrderRow.ticker == t, OrderRow.id != oid,
+                OrderRow.status.in_(("unknown", "sending")))).first()
+        if blocking:
+            return self._reject(oid, f"{t}: 응답 유실 주문 #{blocking[0]} 확인 전이라 신규 주문 보류",
+                                "KIS_UNKNOWN_PENDING")
+        ex, sym = order_exchange(t), kis_symbol(t)
+        if ex is None or sym is None:
+            res = self._reject(oid, f"KIS 거래소 코드 없음: {t} (실전 주문 대상 아님)", "KIS_NO_SYMBOL")
+            self._alert(("no_symbol", t), f"⚠️ {t}: KIS 거래소 코드가 없어 실전 주문에서 제외합니다")
+            return res
+        if qty < 1:
+            return self._reject(oid, f"주문 수량 오류: {qty}", "KIS_BAD_QTY")
+        try:
+            q = self.get_quote(t)
+        except Exception as e:
+            return self._reject(oid, f"시세 조회 실패: {e}", _guard_for(e))
+        trip = check_quote(q.price, q.ts, now, q.prev_close)
+        if trip:
+            return self._reject(oid, trip.message, trip.code)
+        price = limit_price(side, q.price)
+        if intent.limit_price is not None:  # an explicit limit (e.g. rebuy): never pay more / take less
+            if (side == "buy" and q.price > intent.limit_price) or (side == "sell" and q.price < intent.limit_price):
+                return self._reject(oid, f"지정가 ${intent.limit_price} 미도달 (현재 ${q.price})",
+                                    "KIS_LIMIT_NOT_REACHED")
+            price = min(price, intent.limit_price) if side == "buy" else max(price, intent.limit_price)
+        if price <= 0:
+            return self._reject(oid, f"지정가 계산 오류: {price}", "BAD_QUOTE")
+        if pre_send_check is not None:
+            try:
+                refusal = pre_send_check(intent, price)
+            except Exception as e:
+                refusal = (_guard_for(e), f"주문 전 점검 실패: {e}")
+            if refusal:
+                guard, reason = refusal if isinstance(refusal, tuple) else ("PRE_SEND", refusal)
+                return self._reject(oid, str(reason), guard)
+        avg = None
+        if side == "sell":
+            try:
+                pos = self.positions().get(sym)
+            except Exception as e:
+                return self._reject(oid, f"잔고 조회 실패: {e}", _guard_for(e))
+            if pos is None or pos.qty < qty:
+                return self._reject(oid, f"보유 수량 부족: {t} 보유 {pos.qty if pos else 0}주 < 매도 {qty}주",
+                                    "KIS_NO_POSITION")
+            avg = pos.avg_price
+        # commit 'sending' BEFORE the POST: a crash from here on can only ever become 'unknown'
+        sent = now.astimezone(timezone.utc)
+        with self._session_factory() as s:
+            moved = s.execute(update(OrderRow).where(OrderRow.id == oid, OrderRow.status == "executing").values(
+                status="sending", limit_price=price, guard_code=None,
+                message=f"SENT={sent.isoformat()}" + (f";AVG={avg!r}" if avg is not None else "")))
+            s.commit()
+        if moved.rowcount != 1:  # someone else changed the row: do not send
+            with self._session_factory() as s:
+                return self._result(s.get(OrderRow, oid))
+        body = {
+            "CANO": self.client.cano, "ACNT_PRDT_CD": self.client.acnt_prdt_cd, "OVRS_EXCG_CD": ex,
+            "PDNO": sym, "ORD_QTY": str(qty), "OVRS_ORD_UNPR": _price_str(price), "CTAC_TLNO": "",
+            "MGCO_APTM_ODNO": "", "SLL_TYPE": "00" if side == "sell" else "", "ORD_SVR_DVSN_CD": "0",
+            "ORD_DVSN": "00",
+        }
+        try:
+            data = self.client.post(ORDER_PATH, self.client.tr(TR_BUY if side == "buy" else TR_SELL), body)
+        except KisApiError as e:  # explicit rt_cd != 0 with a msg_cd: definitely not accepted
+            res = self._reject(oid, f"KIS 주문 거절 [{e.msg_cd}] {e.msg}", "KIS_API")
+        except KisAuthError as e:  # explicit auth failure code: not accepted
+            res = self._reject(oid, f"KIS 인증 오류로 주문 거절: {e}", "KIS_AUTH")
+        except Exception as e:  # KisTimeout, rate limit, anything else: the outcome is unknown
+            log.warning(redact(f"KIS order #{oid} outcome unknown: {type(e).__name__}: {e}"))
+            res = self._finish(oid, status="unknown")
+        else:
+            odno = parse_order_odno(data)
+            res = self._finish(oid, status="open", message=_odno_msg(odno, avg)) if odno else \
+                self._finish(oid, status="unknown")
+        if res.guard == "KIS_UNKNOWN":
+            self._alert_unknown(oid, t, side, qty)
+        self.invalidate()
+        return res
+
+    # ------------------------------------------------------------ startup
+    def mark_interrupted(self) -> int:
+        """At startup: every 'sending' row of this broker died mid-request -> 'unknown' (never re-sent)."""
+        with self._order_lock:
+            with self._session_factory() as s:
+                rows = s.execute(select(OrderRow).where(OrderRow.broker == self.name,
+                                                        OrderRow.status == "sending")).scalars().all()
+                for r in rows:
+                    r.status = "unknown"
+                s.commit()
+                info = [(r.id, r.ticker, r.side, r.qty) for r in rows]
+            for oid, t, side, qty in info:
+                self._alert_unknown(oid, t, side, qty)
+            return len(info)
+
+    # ------------------------------------------------------------ sync
+    def _ccnl_params(self, start: str, end: str) -> dict:
+        mock = self.client.env == "mock"
+        return {
+            "CANO": self.client.cano, "ACNT_PRDT_CD": self.client.acnt_prdt_cd,
+            "PDNO": "" if mock else "%", "ORD_STRT_DT": start, "ORD_END_DT": end,
+            "SLL_BUY_DVSN": "00", "CCLD_NCCS_DVSN": "00", "OVRS_EXCG_CD": "" if mock else "%",
+            "SORT_SQN": "DS", "ORD_DT": "", "ORD_GNO_BRNO": "", "ODNO": "",
+            "CTX_AREA_FK200": "", "CTX_AREA_NK200": "",
+        }
+
+    @staticmethod
+    def _anchor(r: OrderRow) -> datetime:
+        """A time at or before the row's send: SENT for unknown rows, else creation time."""
+        sent = _sent_of(r.message) if r.status == "unknown" else None
+        return sent or aware_utc(r.created_at)
+
+    def process_open_orders(self, now: datetime, allow_buys: bool = True) -> list[OrderResult]:
+        """One inquire-ccnl, then: record fills, finish orders, cancel expired remainders, reconcile unknowns.
+
+        KIS is the truth for orders already sent, so fills are recorded whatever allow_buys says.
+        A failing ccnl query raises (nothing changed). Returns results for rows that changed.
+        """
+        with self._order_lock:
+            with self._session_factory() as s:
+                rows = s.execute(select(OrderRow).where(OrderRow.broker == self.name,
+                                                        OrderRow.status.in_(UNRESOLVED))).scalars().all()
+                if not rows:
+                    return []
+                anchors = [self._anchor(r) for r in rows]
+            cur = _session_for(now)
+            start = min([cur.open_kst.date()] + [_session_for(a).open_kst.date() for a in anchors if a])
+            raw = self.client.get_all(CCNL_PATH, self.client.tr(TR_CCNL),
+                                      self._ccnl_params(start.strftime("%Y%m%d"),
+                                                        cur.close_kst.date().strftime("%Y%m%d")),
+                                      list_key="output")
+            fills = parse_fills(raw)
+            by_odno: dict[str, KisFill] = {}
+            for f in fills:
+                if f.odno in by_odno:
+                    raise KisSchemaError("KIS ccnl lists the same odno twice")
+                by_odno[f.odno] = f
+            alerts: list[tuple[tuple, str]] = []
+            to_cancel: list[tuple[int, str, str, int]] = []
+            changed: list[OrderResult] = []
+            filled_changed = False
+            with self._session_factory() as s:
+                rows = s.execute(select(OrderRow).where(OrderRow.broker == self.name,
+                                                        OrderRow.status.in_(UNRESOLVED))
+                                 .order_by(OrderRow.id)).scalars().all()
+                linked = {o for o in (odno_of(r) for r in s.execute(select(OrderRow).where(
+                    OrderRow.broker == self.name, OrderRow.message.like("ODNO=%"))).scalars()) if o}
+                for r in rows:
+                    before = (r.status, r.fill_qty)
+                    if r.status == "unknown":
+                        self._reconcile_unknown(r, fills, linked, now, alerts)
+                    odno = odno_of(r)
+                    f = by_odno.get(odno) if odno and r.status in ("open", "cancelling") else None
+                    if f is not None:
+                        self._apply_fill(r, f, now, alerts)
+                        if (r.status == "open" and f.remaining_qty > 0 and r.expires_at is not None
+                                and naive_utc(now) > r.expires_at and is_market_open(now)):
+                            to_cancel.append((r.id, r.ticker, odno, f.remaining_qty))
+                    if (r.status, r.fill_qty) != before:
+                        filled_changed = filled_changed or r.fill_qty != before[1]
+                        changed.append(self._result(r))
+                s.commit()
+            for key, text in alerts:
+                self._alert(key, text)
+            if filled_changed:
+                self.invalidate()
+            for oid, t, odno, remaining in to_cancel:
+                res = self._cancel(oid, t, odno, remaining)
+                if res is not None:
+                    changed = [c for c in changed if c.order_id != oid] + [res]
+            return changed
+
+    def _reconcile_unknown(self, r: OrderRow, fills: list[KisFill], linked: set[str], now: datetime,
+                           alerts: list) -> None:
+        sent, sym = _sent_of(r.message), kis_symbol(r.ticker)
+        if sent is None or sym is None:  # cannot match safely: stay unknown (ticker stays blocked)
+            alerts.append((("unknown_unmatchable", r.id),
+                           f"⚠️ {r.ticker} 응답 유실 주문 #{r.id}: 전송 시각 기록이 없어 자동 확인 불가 — 직접 확인 필요"))
+            return
+        sess = _session_for(sent)
+        cands = []
+        for f in fills:
+            if f.odno in linked or f.ticker != sym or f.side != r.side or f.ord_qty != r.qty:
+                continue
+            at = _ord_dt(f.ord_time, sess)
+            if at is not None and at >= sent - SEND_TIME_TOLERANCE:
+                cands.append(f)
+        if len(cands) == 1:
+            r.status, r.message = "open", _odno_msg(cands[0].odno, _avg_of(r.message))
+            linked.add(cands[0].odno)
+            alerts.append((("unknown_adopted", r.id),
+                           f"ℹ️ {r.ticker} 응답 유실 주문 #{r.id}: 주문번호 {cands[0].odno}로 접수 확인"))
+        elif len(cands) > 1:
+            alerts.append((("unknown_ambiguous", r.id),
+                           f"⚠️ {r.ticker} 응답 유실 주문 #{r.id}: 체결 조회에 맞는 후보가 {len(cands)}건이라 "
+                           f"자동 연결하지 않음 — 직접 확인 필요 (이 종목 신규 주문 보류 유지)"))
+        elif now > sess.close_kst + UNKNOWN_GRACE:
+            r.status, r.message, r.guard_code = "rejected", NOT_RECEIVED_MSG, "KIS_NOT_RECEIVED"
+            alerts.append((("unknown_rejected", r.id),
+                           f"⚠️ {r.ticker} 응답 유실 주문 #{r.id}: 장 마감 후에도 체결 조회에 없어 미접수로 닫습니다"))
+
+    def _apply_fill(self, r: OrderRow, f: KisFill, now: datetime, alerts: list) -> None:
+        if f.ticker != kis_symbol(r.ticker) or f.side != r.side or f.ord_qty != r.qty:
+            alerts.append((("ccnl_mismatch", r.id),
+                           f"⚠️ 주문 #{r.id} {r.ticker}: 체결 조회 내용이 주문과 다름 "
+                           f"(KIS {f.ticker} {f.side} {f.ord_qty}주) — 반영하지 않음, 직접 확인 필요"))
+            return
+        if f.filled_qty > 0:
+            r.fill_qty, r.fill_price, r.commission = f.filled_qty, f.avg_price, 0.0
+            if r.filled_at is None:
+                r.filled_at = naive_utc(now)
+            avg = _avg_of(r.message)
+            if r.side == "sell" and avg is not None:
+                r.realized_pnl = (f.avg_price - avg) * f.filled_qty
+        if f.remaining_qty > 0:
+            return
+        if f.filled_qty >= r.qty:
+            r.status = "filled"
+        elif r.status == "cancelling" or not is_market_open(now):
+            # cancel resolved, or the day order is over: keep only the filled part
+            r.status = "expired"
+
+    def _cancel(self, oid: int, ticker: str, odno: str, remaining: int) -> OrderResult | None:
+        ex, sym = order_exchange(ticker), kis_symbol(ticker)
+        if ex is None or sym is None:
+            return None
+        body = {
+            "CANO": self.client.cano, "ACNT_PRDT_CD": self.client.acnt_prdt_cd, "OVRS_EXCG_CD": ex,
+            "PDNO": sym, "ORGN_ODNO": odno, "RVSE_CNCL_DVSN_CD": "02", "ORD_QTY": str(remaining),
+            "OVRS_ORD_UNPR": "0", "MGCO_APTM_ODNO": "", "ORD_SVR_DVSN_CD": "0",
+        }
+        try:
+            self.client.post(CANCEL_PATH, self.client.tr(TR_CANCEL), body)
+        except KisTimeout:
+            pass  # the cancel may or may not have landed: 'cancelling', ccnl decides (never assume)
+        except Exception as e:  # explicit refusal (or anything else): stay open, retry on the next sync
+            self._alert(("cancel_failed", oid),
+                        f"⚠️ {ticker} 주문 #{oid} 미체결분 취소 실패: {type(e).__name__}: {e} — 다음 동기화에서 재시도")
+            return None
+        with self._session_factory() as s:
+            moved = s.execute(update(OrderRow).where(OrderRow.id == oid, OrderRow.status == "open")
+                              .values(status="cancelling"))
+            s.commit()
+            return self._result(s.get(OrderRow, oid)) if moved.rowcount == 1 else None
+
+    # ------------------------------------------------------------ fills / pnl
+    def fills_since(self, since: datetime) -> list[FillRecord]:
+        with self._session_factory() as s:
+            rows = s.execute(select(OrderRow).where(
+                OrderRow.broker == self.name, OrderRow.status.in_(FILL_STATUSES), OrderRow.fill_qty > 0,
+                OrderRow.filled_at.is_not(None), OrderRow.filled_at >= naive_utc(since))
+                .order_by(OrderRow.filled_at, OrderRow.id)).scalars().all()
+        return [FillRecord(ticker=r.ticker, side=r.side, qty=r.fill_qty, price=r.fill_price,
+                           filled_at=aware_utc(r.filled_at)) for r in rows]
+
+    def realized_pnls(self) -> list[float]:
+        with self._session_factory() as s:
+            return [p for p in s.execute(select(OrderRow.realized_pnl).where(
+                OrderRow.broker == self.name, OrderRow.side == "sell", OrderRow.status.in_(("filled", "expired")),
+                OrderRow.realized_pnl.is_not(None)).order_by(OrderRow.filled_at, OrderRow.id)).scalars()]

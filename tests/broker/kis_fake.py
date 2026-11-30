@@ -174,3 +174,32 @@ def present_balance_body(usd="512.30") -> dict:
         {"crcy_cd": "KRW", "frcr_dncl_amt_2": "0"},
         {"crcy_cd": "USD", "frcr_dncl_amt_2": usd},
     ], "output3": {}}
+
+
+# ---- fixture builders for the order endpoints ----
+ORDER_PATH = "/uapi/overseas-stock/v1/trading/order"
+CANCEL_PATH = "/uapi/overseas-stock/v1/trading/order-rvsecncl"
+CCNL_PATH = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
+
+
+def order_body(odno="0000123") -> dict:
+    return {**_OK, "msg1": "주문 전송 완료 되었습니다.", "output": {"KRX_FWDG_ORD_ORGNO": "01790", "ODNO": odno,
+                                                           "ORD_TMD": "000001"}}
+
+
+def order_error_body(msg1="주문가능금액이 부족합니다.", msg_cd="APBK0952") -> dict:
+    return {"rt_cd": "1", "msg_cd": msg_cd, "msg1": msg1}
+
+
+def ccnl_row(odno: str, pdno: str = "AAPL", side: str = "buy", ord_qty: int = 1, filled: int = 0,
+             price: str = "0", remaining: int | None = None, tmd: str = "000010") -> dict:
+    """One inquire-ccnl output row; remaining defaults to ord_qty - filled."""
+    rem = ord_qty - filled if remaining is None else remaining
+    return {"ord_dt": "20261201", "odno": odno, "orgn_odno": "", "pdno": pdno, "prdt_name": pdno,
+            "sll_buy_dvsn_cd": "01" if side == "sell" else "02", "ft_ord_qty": str(ord_qty),
+            "ft_ord_unpr3": "188.14", "ft_ccld_qty": str(filled), "ft_ccld_unpr3": price,
+            "nccs_qty": str(rem), "ord_tmd": tmd, "ovrs_excg_cd": "NASD"}
+
+
+def ccnl_body(rows: list[dict]) -> dict:
+    return {**_OK, "output": rows, "ctx_area_fk200": "", "ctx_area_nk200": ""}
