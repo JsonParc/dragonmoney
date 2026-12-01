@@ -1,19 +1,26 @@
 """LLM cost guard, stage 1 (plan docs/superpowers/specs/2026-12-01-llm-cost-control-plan.md §4 and §9; C24, C27,
-C38).
+C38, C39; Codex re-review §7.18).
 
-- Every provider attempt RESERVES its worst case before it is sent (input estimated from the text size, plus the
-  full max_tokens of output, plus an image allowance), in KRW at the fx fixed on that row, and is checked atomically
-  against the per-call, KST-daily, KST-monthly and cumulative limits (a write takes the SQLite write lock first, a
-  process lock covers threads). Anything that cannot be priced is refused before sending.
-- A reservation ends once: 'settled' (actual tokens at the row's price and fx), 'released' (definitely not billed)
-  or 'uncertain' (maybe billed: counted at the reserved amount, never given back).
-- Free-tier providers cost 0 only while the user verified the key as free (with an expiry); otherwise they are
-  priced at list price. Zero-cost calls are still counted per day.
-- Cost locks are separate from the trading pause and /resume: COST_MANUAL (/costlock), COST_RECOVERY (restart with
-  unfinished calls, or a restore suspected), plus the daily / monthly / cumulative limits when reached. Any of them
-  blocks paid calls and new buys; verified-free calls go on.
-- A watermark file OUTSIDE the database (seq, cumulative KRW, db id, heartbeat) shows when the database went
-  back in time (a restored backup) or when a whole-disk restore / long stop happened (heartbeat older than 24 h).
+- Every provider attempt RESERVES its worst case before it is sent, in KRW at the fx fixed on that row, checked
+  atomically against the per-call, KST-daily, KST-monthly and cumulative limits (a write takes the SQLite write
+  lock first, a process lock covers threads). The worst case is a proven bound (pricing.py BOUNDS): UTF-8 bytes of
+  the input, the PNG's own size for an image, and max_tokens only where it is a hard cap on billed output. Anything
+  that cannot be bounded or priced is refused before sending.
+- A reservation ends once: 'settled' (actual tokens at the price of the model that actually answered), 'released'
+  (definitely not billed) or 'uncertain' (maybe billed, or the usage / the served model's price cannot be read:
+  counted at the reserved amount, never given back).
+- A free-tier provider costs 0 only while the user verified THAT KEY as free (key id + expiry). Otherwise it is
+  treated exactly like a paid provider (C39): paid seats only, list price. Zero-cost calls are counted per day.
+- Cost locks are separate from the trading pause and /resume: COST_MANUAL (/costlock), COST_RECOVERY (unfinished
+  calls at start, or evidence that the database lost spend), the daily / monthly / cumulative limits when reached
+  (these block paid calls and new buys), and COST_RESTART, set at every start (C39: a whole-disk restore of a recent
+  snapshot cannot be told from a restart), which blocks paid calls only until the user confirms. Verified-free
+  calls always go on.
+- A record file OUTSIDE the database keeps only IRREVERSIBLE spend (settled cost, uncertain reservations,
+  corrections; never an open reservation, which may still be released): seq, cumulative, per KST day (45 days) and
+  per KST month (3 months), db id, heartbeat. A database with less than the record lost spend (a restored backup);
+  unlocking puts it back on its own day and month. Without a trustworthy record (missing, unreadable, another
+  database) only amounts the user read from the provider consoles unlock it (audited).
 """
 from __future__ import annotations
 
@@ -32,7 +39,8 @@ from sqlalchemy import case, func, select
 
 from stockbot.config import CostConfig
 from stockbot.llm.base import CostBlocked, LLMClient, LLMRequest, LLMResponse
-from stockbot.llm.pricing import IMAGE_TOKENS, PRICE_VERSION, TOKENS_PER_CHAR, family, list_price
+from stockbot.llm.pricing import (BOUNDED_OUTPUT_PROVIDERS, PRICE_VERSION, billed_model, family, image_token_bound,
+                                  input_token_bound, list_price)
 from stockbot.market_calendar import KST
 from stockbot.models import LLMSpend
 from stockbot.secrets_filter import redact
@@ -43,13 +51,18 @@ log = logging.getLogger(__name__)
 LOCKS_KEY = "cost_locks"
 SEQ_KEY = "cost_seq"
 DB_ID_KEY = "cost_db_id"
+AUDIT_KEY = "cost_audit"
 MANUAL = "COST_MANUAL"
 RECOVERY = "COST_RECOVERY"
+RESTART = "COST_RESTART"
 DAILY, MONTHLY, TOTAL = "COST_DAILY", "COST_MONTHLY", "COST_TOTAL"
+PAID_ONLY_LOCKS = {RESTART}          # block paid calls only, never buys
 FREE_VERIFIED, PAID, UNKNOWN = "FREE_VERIFIED", "PAID", "UNKNOWN"
 HEARTBEAT_STALE = timedelta(hours=24)
-LOCK_NAMES = {MANUAL: "수동 비용 잠금", RECOVERY: "비용 복구 잠금", DAILY: "하루 한도", MONTHLY: "월 한도",
-              TOTAL: "누적 한도"}
+RECORD_DAYS = 45
+RECORD_MONTHS = 3
+LOCK_NAMES = {MANUAL: "수동 비용 잠금", RECOVERY: "비용 복구 잠금", RESTART: "재시작 후 유료 AI 확인 전",
+              DAILY: "하루 한도", MONTHLY: "월 한도", TOTAL: "누적 한도"}
 
 
 @dataclass
@@ -77,10 +90,13 @@ def _utc_naive(now: datetime) -> datetime:
     return now.astimezone(timezone.utc).replace(tzinfo=None) if now.tzinfo else now
 
 
+def _aware(now: datetime) -> datetime:
+    return now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+
+
 def _kst(now: datetime) -> tuple[str, str]:
     """(KST date, KST month) of an instant (a naive time is taken as UTC)."""
-    t = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
-    k = t.astimezone(KST)
+    k = _aware(now).astimezone(KST)
     return k.date().isoformat(), k.strftime("%Y-%m")
 
 
@@ -91,7 +107,7 @@ def _parse_time(v) -> datetime | None:
         t = datetime.fromisoformat(v)
     except ValueError:
         return None
-    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    return _aware(t)
 
 
 def _counted():
@@ -100,6 +116,19 @@ def _counted():
     return case((LLMSpend.state == "settled", func.coalesce(LLMSpend.cost_krw, 0.0)),
                 (LLMSpend.state == "released", 0.0),
                 else_=func.coalesce(LLMSpend.reserved_krw, 0.0))
+
+
+def _irreversible():
+    """Spend that can never go away: settled cost and uncertain reservations (an open one may still be released)."""
+    return case((LLMSpend.state == "settled", func.coalesce(LLMSpend.cost_krw, 0.0)),
+                (LLMSpend.state == "uncertain", func.coalesce(LLMSpend.reserved_krw, 0.0)),
+                else_=0.0)
+
+
+def _same_model(served: str, requested: str) -> bool:
+    """The served name is the requested model (or what the provider routes it to), possibly as a dated snapshot."""
+    served = served.removeprefix("models/")
+    return any(served == m or served.startswith(m + "-") for m in {requested, billed_model(requested)})
 
 
 def won(x: float) -> str:
@@ -140,16 +169,18 @@ class BudgetTracker:
 
     # ------------------------------------------------------------ pricing
     def free_status(self, client: LLMClient, now: datetime, cfg: CostConfig | None = None) -> str:
+        """FREE_VERIFIED only for a free-tier provider whose CURRENT key the user verified (not expired)."""
         cfg = cfg or self.config()
         if not client.is_free:
             return PAID
         rec = cfg.free_verified.get(family(client.provider))
-        until = _parse_time(rec.get("until")) if isinstance(rec, dict) else None
-        return FREE_VERIFIED if until is not None and until > (now if now.tzinfo else
-                                                                 now.replace(tzinfo=timezone.utc)) else UNKNOWN
+        if not isinstance(rec, dict) or rec.get("key_id") != getattr(client, "key_id", None):
+            return UNKNOWN
+        until = _parse_time(rec.get("until"))
+        return FREE_VERIFIED if until is not None and until > _aware(now) else UNKNOWN
 
     def quote(self, client: LLMClient, req: LLMRequest, now: datetime, cfg: CostConfig | None = None) -> Quote:
-        """The worst case of one attempt. Raises CostBlocked when it cannot be priced."""
+        """The proven worst case of one attempt. Raises CostBlocked when it cannot be bounded or priced."""
         cfg = cfg or self.config()
         fx = cfg.krw_per_usd
         if not (isinstance(fx, (int, float)) and math.isfinite(fx) and fx > 0):
@@ -157,13 +188,19 @@ class BudgetTracker:
         status = self.free_status(client, now, cfg)
         if status == FREE_VERIFIED:
             return Quote(status, (0.0, 0.0), 0.0, 0.0, fx)
+        if family(client.provider) not in BOUNDED_OUTPUT_PROVIDERS:
+            raise CostBlocked(f"{client.provider}/{client.model}: 출력 비용 상한을 보장할 수 없어 유료로는 호출하지 않음 "
+                              f"(무료 키로 확인 등록하면 사용)")
         price = list_price(client.model)
         if price is None:
             raise CostBlocked(f"{client.provider}/{client.model}: 가격을 모르는 모델이라 호출하지 않음")
-        est_in = math.ceil((len(req.system) + len(req.user)) * TOKENS_PER_CHAR)
+        tokens_in = input_token_bound(req.system, req.user)
         if req.image_png is not None and client.supports_image:
-            est_in += IMAGE_TOKENS
-        usd = (est_in * price[0] + max(req.max_tokens, 0) * price[1]) / 1_000_000
+            img = image_token_bound(req.image_png)
+            if img is None:
+                raise CostBlocked("이미지 크기를 읽을 수 없어 비용 상한을 계산할 수 없음")
+            tokens_in += img
+        usd = (tokens_in * price[0] + max(req.max_tokens, 0) * price[1]) / 1_000_000
         return Quote(status, price, usd, usd * fx, fx)
 
     # ------------------------------------------------------------ sums and locks
@@ -218,9 +255,10 @@ class BudgetTracker:
         return out
 
     def buy_block_reason(self, now: datetime) -> str | None:
-        """Why new buys are blocked by cost (None = not). Unreadable counts as blocked."""
+        """Why new buys are blocked by cost (None = not). The restart lock blocks paid calls only (C39).
+        Unreadable counts as blocked."""
         try:
-            locks = self.locks(now)
+            locks = {k: v for k, v in self.locks(now).items() if k not in PAID_ONLY_LOCKS}
         except Exception as e:  # noqa: BLE001
             return redact(f"AI 비용 기록을 읽을 수 없음: {type(e).__name__}")
         if not locks:
@@ -284,16 +322,32 @@ class BudgetTracker:
         return res
 
     def _finish(self, res: Reservation, state: str, resp: LLMResponse | None = None) -> bool:
-        """End a reservation once (compare-and-set on 'reserved'). False when it already ended."""
+        """End a reservation once (compare-and-set on 'reserved'). False when it already ended.
+
+        Settling a paid call needs readable usage and the price of the model that actually answered; without
+        either the call stays 'uncertain' at its reserved worst case (COST-R5)."""
         over = None
         with self._lock, self._sf() as s:
             row = s.get(LLMSpend, res.row_id)
             if row is None or row.call_id != res.call_id or row.state != "reserved":
                 return False
+            price = res.price
+            if state == "settled" and resp is not None and not res.free:
+                served = (resp.meta or {}).get("model")
+                if not resp.usage_ok:
+                    state = "uncertain"
+                elif isinstance(served, str) and served and not _same_model(served, row.model):
+                    p = list_price(served.removeprefix("models/"))
+                    if p is None:
+                        state = "uncertain"
+                        log.warning(redact(f"LLM call answered by {served!r} (asked {row.model!r}): no price, "
+                                           f"kept at its reservation"))
+                    else:
+                        price = p
             row.state, row.settled_at = state, datetime.now(timezone.utc).replace(tzinfo=None)
             if state == "settled" and resp is not None:
                 tin, tout = int(resp.input_tokens or 0), int(resp.output_tokens or 0)
-                usd = 0.0 if res.free else (tin * res.price[0] + tout * res.price[1]) / 1_000_000
+                usd = 0.0 if res.free else (tin * price[0] + tout * price[1]) / 1_000_000
                 row.input_tokens, row.output_tokens = tin, tout
                 row.cost_usd, row.cost_krw = usd, usd * (row.krw_per_usd or res.krw_per_usd)
                 if row.cost_krw > (row.reserved_krw or 0.0) + 1e-9:
@@ -306,6 +360,12 @@ class BudgetTracker:
 
     def settle(self, res: Reservation, resp: LLMResponse) -> bool:
         return self._finish(res, "settled", resp)
+
+    def settle_usage(self, res: Reservation, provider: str, model: str, input_tokens: int, output_tokens: int,
+                     served: str | None = None) -> bool:
+        """A billed failure (e.g. a refusal with usage): settled at that usage."""
+        return self.settle(res, LLMResponse(text="", provider=provider, model=model, input_tokens=input_tokens,
+                                            output_tokens=output_tokens, meta={"model": served} if served else {}))
 
     def release(self, res: Reservation) -> bool:
         return self._finish(res, "released")
@@ -338,15 +398,37 @@ class BudgetTracker:
         fx = self.config().krw_per_usd
         self._record(now, provider, "-", krw / fx, krw, fx, "manual")
 
-    # ------------------------------------------------------------ watermark (outside the database)
-    def _db_state(self, s) -> tuple[str, int, float]:
+    # ------------------------------------------------------------ irreversible spend and the outside record
+    @staticmethod
+    def _irr_by(s, column, keys) -> dict[str, float]:
+        keys = [k for k in keys if k]
+        if not keys:
+            return {}
+        rows = s.execute(select(column, func.sum(_irreversible())).where(column.in_(keys)).group_by(column)).all()
+        got = {k: float(v or 0.0) for k, v in rows}
+        return {k: got.get(k, 0.0) for k in keys}
+
+    def _irr(self, s, now: datetime) -> dict:
+        """Irreversible spend: total, per KST day (last RECORD_DAYS) and per KST month (last RECORD_MONTHS)."""
+        k = _aware(now).astimezone(KST)
+        days = [(k.date() - timedelta(days=i)).isoformat() for i in range(RECORD_DAYS)]
+        months, y, m = [], k.year, k.month
+        for _ in range(RECORD_MONTHS):
+            months.append(f"{y:04d}-{m:02d}")
+            y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+        total = float(s.execute(select(func.coalesce(func.sum(_irreversible()), 0.0))).scalar_one())
+        return {"total": total,
+                "days": {d: v for d, v in self._irr_by(s, LLMSpend.kst_date, days).items() if v > 0},
+                "months": {mo: v for mo, v in self._irr_by(s, LLMSpend.kst_month, months).items() if v > 0}}
+
+    def _db_state(self, s, now: datetime | None = None) -> tuple[str, int, dict]:
         db_id = get_kv(s, DB_ID_KEY)
         if not isinstance(db_id, str) or not db_id:
             db_id = uuid.uuid4().hex
             set_kv(s, DB_ID_KEY, db_id)
             s.commit()
         seq = get_kv(s, SEQ_KEY)
-        return db_id, int(seq) if isinstance(seq, int) else 0, self._sums(s, datetime.now(timezone.utc))["total"]
+        return db_id, int(seq) if isinstance(seq, int) else 0, self._irr(s, now or datetime.now(timezone.utc))
 
     def _read_watermark(self):
         """dict, None (no file) or 'bad' (unreadable)."""
@@ -355,31 +437,42 @@ class BudgetTracker:
         try:
             v = json.loads(self._wm.read_text(encoding="utf-8"))
             if not (isinstance(v, dict) and isinstance(v.get("db_id"), str) and isinstance(v.get("seq"), int)
-                    and isinstance(v.get("total_krw"), (int, float))):
+                    and isinstance(v.get("total_krw"), (int, float))
+                    and isinstance(v.get("days", {}), dict) and isinstance(v.get("months", {}), dict)):
                 return "bad"
             return v
         except Exception:  # noqa: BLE001
             return "bad"
 
     def _write_watermark(self, heartbeat: datetime | None = None, force: bool = False) -> None:
-        """Seq and cumulative KRW never move backwards in the file; the heartbeat only moves forward. Frozen while
-        a recovery lock stands (the file is the evidence), unless `force` (the unlock)."""
+        """Only irreversible spend is written, so no value in the file ever has to go down (COST-R1); every value
+        is the larger of the file and the database. Frozen while a recovery lock stands (the file is the evidence),
+        unless `force` (the unlock rewrites it from the corrected database)."""
         if self._wm is None:
             return
         try:
+            now = heartbeat or datetime.now(timezone.utc)
             with self._sf() as s:
                 if not force and RECOVERY in self._stored_locks(s):
                     return
-                db_id, seq, total = self._db_state(s)
+                db_id, seq, irr = self._db_state(s, now)
+            total, days, months = irr["total"], dict(irr["days"]), dict(irr["months"])
             old = self._read_watermark()
             hb = heartbeat
-            if isinstance(old, dict) and not force:
-                if old.get("db_id") == db_id:
-                    seq, total = max(seq, old["seq"]), max(total, float(old["total_krw"]))
+            if isinstance(old, dict) and not force and old.get("db_id") == db_id:
+                seq, total = max(seq, old["seq"]), max(total, float(old["total_krw"]))
+                for mine, theirs in ((days, old.get("days", {})), (months, old.get("months", {}))):
+                    for key, v in theirs.items():
+                        if isinstance(v, (int, float)):
+                            mine[key] = max(mine.get(key, 0.0), float(v))
                 prev = _parse_time(old.get("heartbeat_at"))
                 hb = max(x for x in (hb, prev) if x is not None) if (hb or prev) else None
-            hb = hb or datetime.now(timezone.utc)
-            data = {"db_id": db_id, "seq": seq, "total_krw": total, "heartbeat_at": hb.isoformat()}
+            cut_day, _ = _kst(now - timedelta(days=RECORD_DAYS - 1))
+            keep_months = set(self._irr_months(now))
+            data = {"db_id": db_id, "seq": seq, "total_krw": total,
+                    "days": {d: v for d, v in sorted(days.items()) if d >= cut_day},
+                    "months": {m: v for m, v in sorted(months.items()) if m in keep_months},
+                    "heartbeat_at": (hb or datetime.now(timezone.utc)).isoformat()}
             self._wm.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._wm.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf-8")
@@ -387,12 +480,22 @@ class BudgetTracker:
         except Exception as e:  # noqa: BLE001 - the next write tries again; startup compares what is there
             log.error(redact(f"cost watermark write failed: {type(e).__name__}: {e}"))
 
+    @staticmethod
+    def _irr_months(now: datetime) -> list[str]:
+        k = _aware(now).astimezone(KST)
+        out, y, m = [], k.year, k.month
+        for _ in range(RECORD_MONTHS):
+            out.append(f"{y:04d}-{m:02d}")
+            y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+        return out
+
     def heartbeat(self, now: datetime) -> None:
         self._write_watermark(heartbeat=now)
 
     def startup_check(self, now: datetime) -> list[str]:
-        """At bot start: unfinished reservations become 'uncertain'; the database is compared with the watermark.
-        Any problem sets COST_RECOVERY (paid calls and new buys blocked until /costunlock recovery, PIN)."""
+        """At bot start: unfinished reservations become 'uncertain'; the database is compared with the outside
+        record (COST_RECOVERY on any doubt: paid calls and new buys blocked until /costunlock recovery, PIN); and
+        COST_RESTART is set (paid calls only, until /costunlock restart, PIN; C39). Returns the recovery problems."""
         problems: list[str] = []
         with self._lock, self._sf() as s:
             open_rows = s.execute(select(LLMSpend).where(LLMSpend.state == "reserved")).scalars().all()
@@ -403,10 +506,12 @@ class BudgetTracker:
             problems.append(f"결과를 모르는 AI 호출 {len(open_rows)}건 "
                             f"(최대 {won(sum(r.reserved_krw or 0.0 for r in open_rows))}으로 계산)")
         if self._wm is not None:
-            with self._sf() as s:
-                db_id, seq, total = self._db_state(s)
             wm = self._read_watermark()
-            t = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+            with self._sf() as s:
+                db_id, seq, irr = self._db_state(s, now)
+                if isinstance(wm, dict):
+                    db_days = self._irr_by(s, LLMSpend.kst_date, list(wm.get("days", {})))
+                    db_months = self._irr_by(s, LLMSpend.kst_month, list(wm.get("months", {})))
             if wm is None:
                 if seq > 0:
                     problems.append("DB 밖 비용 기록 파일이 없음")
@@ -415,12 +520,16 @@ class BudgetTracker:
             else:
                 if wm["db_id"] != db_id:
                     problems.append("DB 밖 비용 기록이 다른 DB의 것 (DB 교체·복원 의심)")
-                elif seq < wm["seq"] or total + 0.5 < float(wm["total_krw"]):
-                    problems.append(f"DB의 비용 기록이 DB 밖 기록보다 오래됨 (백업 복원 의심: DB 누적 {won(total)}, "
-                                    f"기록 {won(float(wm['total_krw']))})")
+                else:
+                    lost = [k for k, v in wm.get("days", {}).items() if float(v) > db_days.get(k, 0.0) + 0.5]
+                    lost += [k for k, v in wm.get("months", {}).items() if float(v) > db_months.get(k, 0.0) + 0.5]
+                    if seq < wm["seq"] or irr["total"] + 0.5 < float(wm["total_krw"]) or lost:
+                        problems.append(f"DB의 비용 기록이 DB 밖 기록보다 적음 (백업 복원 의심: DB 누적 "
+                                        f"{won(irr['total'])}, 기록 {won(float(wm['total_krw']))})")
                 hb = _parse_time(wm.get("heartbeat_at"))
-                if hb is None or t - hb > HEARTBEAT_STALE:
+                if hb is None or _aware(now) - hb > HEARTBEAT_STALE:
                     problems.append("마지막 생존 기록이 24시간 넘게 지남 (서버 전체 복원 또는 장기 중단 의심)")
+        self.set_lock(RESTART, "재시작: 비용 기록 확인 전 유료 AI 호출 잠금", now)
         if problems:
             self.set_lock(RECOVERY, "; ".join(problems), now)
             self._notify("⛔ AI 비용 복구 잠금: " + "; ".join(problems) + "\n유료 AI 호출과 신규 매수를 막았습니다 "
@@ -428,32 +537,86 @@ class BudgetTracker:
                          "/costunlock recovery (PIN)")
         else:
             self._write_watermark(heartbeat=now)
+            try:
+                paid_seats = list(self.config().paid_seats)
+            except Exception:  # noqa: BLE001
+                paid_seats = []
+            if paid_seats:  # nothing to confirm while no seat may use a paid provider
+                self._notify("🔒 재시작: 유료 AI 호출을 잠갔습니다 (서버 복원과 재시작을 구분할 수 없어서). /cost 와 "
+                             "제공사 콘솔 사용액을 확인한 뒤 /costunlock restart (PIN). 확인된 무료 AI·매매는 계속합니다.")
         return problems
 
-    def unlock_recovery(self, now: datetime) -> str:
-        """/costunlock recovery (PIN): put back spend the database lost (watermark total above the database's) as a
-        'restore correction' row, then lift the lock and rewrite the watermark from the database."""
+    def unlock_recovery(self, now: datetime, amounts: tuple[float, float, float] | None = None) -> tuple[bool, str]:
+        """/costunlock recovery (PIN). With a trustworthy outside record (this database's), the spend the
+        database lost is put back on its own KST day and month, then the total (COST-R2). Without one (missing,
+        unreadable, another database) it stays locked unless `amounts` = (today, this month, cumulative) in KRW,
+        read by the user from the provider consoles (COST-R3); amounts only ever raise the sums. Every unlock is
+        audited. Lifts COST_RECOVERY and COST_RESTART."""
         wm = self._read_watermark()
         fx = self.config().krw_per_usd
         with self._sf() as s:
-            total = self._sums(s, now)["total"]
-        diff = float(wm["total_krw"]) - total if isinstance(wm, dict) else 0.0
-        if diff > 0.5:
-            _, month = _kst(now)
-            self._record(now, "restore_correction", "-", diff / fx, diff, fx, "correction", kst=("", month))
+            db_id, seq, irr = self._db_state(s, now)
+            trusted = isinstance(wm, dict) and wm["db_id"] == db_id
+            db_days = self._irr_by(s, LLMSpend.kst_date, list(wm.get("days", {}))) if trusted else {}
+            db_months = self._irr_by(s, LLMSpend.kst_month, list(wm.get("months", {}))) if trusted else {}
+        if not trusted and amounts is None:
+            why = ("DB 밖 비용 기록이 없거나 읽을 수 없음" if not isinstance(wm, dict)
+                   else "DB 밖 비용 기록이 다른 DB의 것")
+            return False, (f"복구 잠금을 풀지 않았습니다: {why}. 각 제공사 콘솔에서 확인한 사용액을 원화로 넣어 주세요 "
+                           f"(1달러 = {fx:,.0f}원으로 환산):\n/costunlock recovery 오늘 이번달 누적  예) /costunlock "
+                           f"recovery 1200 35000 210000")
+        today, month = _kst(now)
+        corrections: list[tuple[str, str, float]] = []
+        add_day: dict[str, float] = {}
+        add_month: dict[str, float] = {}
+        if trusted:
+            for d, v in wm.get("days", {}).items():
+                diff = float(v) - db_days.get(d, 0.0)
+                if diff > 0.5:
+                    corrections.append((d, d[:7], diff))
+                    add_day[d] = add_day.get(d, 0.0) + diff
+                    add_month[d[:7]] = add_month.get(d[:7], 0.0) + diff
+            for m, v in wm.get("months", {}).items():
+                diff = float(v) - (db_months.get(m, 0.0) + add_month.get(m, 0.0))
+                if diff > 0.5:
+                    corrections.append(("", m, diff))
+                    add_month[m] = add_month.get(m, 0.0) + diff
+            diff = float(wm["total_krw"]) - (irr["total"] + sum(c[2] for c in corrections))
+            if diff > 0.5:
+                corrections.append(("", "", diff))
+        if amounts is not None:
+            with self._sf() as s:
+                cur_day = self._irr_by(s, LLMSpend.kst_date, [today]).get(today, 0.0) + add_day.get(today, 0.0)
+                cur_month = (self._irr_by(s, LLMSpend.kst_month, [month]).get(month, 0.0)
+                             + add_month.get(month, 0.0))
+            cur_total = irr["total"] + sum(c[2] for c in corrections)
+            a_day, a_month, a_total = (float(x) for x in amounts)
+            d1 = max(a_day - cur_day, 0.0)
+            d2 = max(a_month - (cur_month + d1), 0.0)
+            d3 = max(a_total - (cur_total + d1 + d2), 0.0)
+            corrections += [c for c in ((today, month, d1), ("", month, d2), ("", "", d3)) if c[2] > 0.5]
+        for day, mo, krw in corrections:
+            self._record(now, "restore_correction", "-", krw / fx, krw, fx, "correction", kst=(day, mo))
         with self._lock, self._sf() as s:
-            if isinstance(wm, dict):
-                seq = int(get_kv(s, SEQ_KEY) or 0)
-                set_kv(s, SEQ_KEY, max(seq, int(wm["seq"])))
+            if isinstance(wm, dict) and trusted:
+                set_kv(s, SEQ_KEY, max(int(get_kv(s, SEQ_KEY) or 0), int(wm["seq"])))
             locks = self._stored_locks(s)
             locks.pop(RECOVERY, None)
+            locks.pop(RESTART, None)
             set_kv(s, LOCKS_KEY, locks)
+            audit = get_kv(s, AUDIT_KEY) if isinstance(get_kv(s, AUDIT_KEY), list) else []
+            audit.append({"at": _aware(now).isoformat(), "trusted_record": trusted,
+                          "amounts": [round(float(x)) for x in amounts] if amounts is not None else None,
+                          "corrections": [[d, m, round(k, 2)] for d, m, k in corrections]})
+            set_kv(s, AUDIT_KEY, audit[-50:])
             s.commit()
         self._write_watermark(heartbeat=now, force=True)
-        note = (f"사라진 지출 {won(diff)}을 복원 보정으로 다시 넣었습니다." if diff > 0.5
-                else "보정할 차이는 없습니다." if isinstance(wm, dict)
-                else "DB 밖 기록을 읽을 수 없어 보정 없이 해제합니다 — 제공사 콘솔 사용액을 확인하세요.")
-        return "AI 비용 복구 잠금을 해제했습니다. " + note
+        put_back = sum(c[2] for c in corrections)
+        log.warning(redact(f"cost recovery unlocked by the user: trusted={trusted} amounts={amounts} "
+                           f"put back {put_back:.0f} KRW"))
+        note = (f"사라진 지출 {won(put_back)}을 날짜·월별 복원 보정으로 다시 넣었습니다." if put_back > 0.5
+                else "보정할 차이는 없습니다.")
+        return True, "AI 비용 복구 잠금을 해제했습니다 (재시작 확인 포함). " + note
 
     def _notify(self, text: str) -> None:
         if self.notifier is None:

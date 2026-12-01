@@ -97,16 +97,50 @@ def test_paidseat_on_off_needs_the_pin(d):
     assert "사용법" in ask(svc, "/paidseat nope on")
 
 
-def test_freeverify_records_evidence_and_expiry(d):
+def test_freeverify_records_evidence_expiry_and_the_key(d):
+    from stockbot.llm.pricing import key_id
+    d.settings.gemini_key = "GEMINI-TEST-KEY-123"
     svc = CommandService(d, d.settings)
     text = pin(svc, "/freeverify gemini AI Studio 키 페이지 Plan=Free 확인")
     rec = d.runtime().cost.free_verified["gemini"]
     assert "Plan=Free" in rec["evidence"] and "90일" in text
+    assert rec["key_id"] == key_id("GEMINI-TEST-KEY-123") and "GEMINI-TEST-KEY" not in str(rec)
     until = datetime.fromisoformat(rec["until"])
     assert timedelta(days=89) < until - NOW <= timedelta(days=90)
     pin(svc, "/freeverify gemini off")
     assert "gemini" not in d.runtime().cost.free_verified
     assert "사용법" in ask(svc, "/freeverify openai 그냥")
+
+
+def test_freeverify_without_a_key_is_refused(d):
+    text = pin(CommandService(d, d.settings), "/freeverify groq 무료 플랜")
+    assert "키가 설정되어 있지 않아" in text and "groq" not in d.runtime().cost.free_verified
+
+
+def test_costunlock_restart_confirms_paid_calls(d):
+    from stockbot.llm.budget import RESTART
+    d.budget.set_lock(RESTART, "재시작")
+    text = pin(CommandService(d, d.settings), "/costunlock restart")
+    assert "해제" in text and "콘솔" in text and RESTART not in d.budget.locks(NOW)
+
+
+def test_costunlock_recovery_without_a_record_needs_console_amounts(d, tmp_path):
+    from pathlib import Path
+    d.budget._wm = Path(tmp_path) / "cost_watermark.json"          # no record file at all
+    d.budget.set_lock(RECOVERY, "기록 없음")
+    svc = CommandService(d, d.settings)
+    assert "콘솔" in pin(svc, "/costunlock recovery")
+    assert RECOVERY in d.budget.locks(NOW)
+    text = pin(svc, "/costunlock recovery 1,200 $20 210000")       # $20 x 1,500 = 30,000
+    assert "해제" in text and RECOVERY not in d.budget.locks(NOW)
+    sums = d.budget.spend_krw(NOW)
+    assert (sums["day"], sums["month"], sums["total"]) == (pytest.approx(1_200), pytest.approx(30_000),
+                                                         pytest.approx(210_000))
+
+
+@pytest.mark.parametrize("arg", ["recovery 1 2", "recovery a b c", "manual 1 2 3", "recovery 500 100 900", "later"])
+def test_costunlock_rejects_bad_amounts(d, arg):
+    assert "사용법" in ask(CommandService(d, d.settings), f"/costunlock {arg}")
 
 
 def test_status_shows_krw_cost(d):

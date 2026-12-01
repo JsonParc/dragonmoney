@@ -23,6 +23,7 @@ class CachedClient:
         self._sf = session_factory
         self.provider, self.model = inner.provider, inner.model
         self.is_free, self.supports_image = inner.is_free, inner.supports_image
+        self.key_id = getattr(inner, "key_id", None)
 
     def lookup(self, req: LLMRequest) -> LLMResponse | None:
         """The cached answer, or None (the router asks first so a cache hit reserves no budget)."""

@@ -25,7 +25,7 @@ HELP = """명령어
 /kischeck KIS 연결 점검  /orders 처리 안 된 KIS 주문
 /resolve 번호 cancelled | filled 수량 가격  앱에서 확인한 주문 정리 (PIN)
 /resetloss 실전 하루 손실 기준 초기화 (PIN)  /resetpeak 고점 대비 손실 기준 초기화 (PIN)
-/cost AI 비용 (원화 한도·잠금)  /costlock AI 비용 잠금  /costunlock manual|recovery (PIN)
+/cost AI 비용 (원화 한도·잠금)  /costlock AI 비용 잠금  /costunlock manual|restart|recovery (PIN)
 /costlimit daily|monthly|call|total 금액 (PIN)  /paidseat 좌석 on|off (PIN)  /freeverify gemini|groq 근거|off (PIN)
 /perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
 /backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)"""
@@ -412,7 +412,9 @@ class CommandService:
         if cmd == "/costunlock":
             from stockbot.llm.cost_ops import UNLOCK_USAGE, parse_unlock
 
-            return self._ask_pin(chat_id, "costunlock", arg, now) if parse_unlock(arg) else Reply(UNLOCK_USAGE)
+            fx = self.d.budget.config().krw_per_usd
+            return (self._ask_pin(chat_id, "costunlock", arg, now) if parse_unlock(arg, fx)
+                    else Reply(UNLOCK_USAGE))
         if cmd == "/costlimit":
             from stockbot.llm.cost_ops import LIMIT_USAGE, parse_costlimit
 
@@ -545,7 +547,8 @@ class CommandService:
             from stockbot.llm import cost_ops as co
 
             if action == "costunlock":
-                return Reply(co.cost_unlock(self.d, co.parse_unlock(arg), now))
+                return Reply(co.cost_unlock(self.d, co.parse_unlock(arg, self.d.budget.config().krw_per_usd),
+                                            now))
             if action == "costlimit":
                 return Reply(co.set_cost_limit(self.d, *co.parse_costlimit(arg)))
             if action == "paidseat":

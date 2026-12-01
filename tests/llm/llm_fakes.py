@@ -38,6 +38,12 @@ class NullBudget:
     def config(self):
         return self._cfg
 
+    def free_status(self, client, now):
+        return "FREE_VERIFIED" if client.is_free else "PAID"
+
+    def settle_usage(self, res, *a, **k):
+        return True
+
     def reserve(self, seat, client, req, now, attempt=0):
         self.reservations.append((seat, client.provider, attempt))
         return object()

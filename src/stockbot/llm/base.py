@@ -23,6 +23,9 @@ class LLMResponse(BaseModel):
     cost_usd: float = 0.0
     cached: bool = False
     meta: dict = {}  # provider response metadata (model actually served, id, fingerprint ...); never credentials
+    # False when the provider gave no readable usage (token counts): the cost guard then keeps the call at its
+    # reserved worst case ('uncertain') instead of settling it at 0
+    usage_ok: bool = True
 
 
 class LLMClient(Protocol):
@@ -53,6 +56,15 @@ class LLMHalted(LLMError):
 class LLMUncertain(LLMError):
     """The request may have reached the provider but no usable answer came back (timeout, lost connection,
     5xx): it may still be billed, so its reservation stays counted ('uncertain')."""
+
+
+class LLMBilledFailure(LLMError):
+    """The provider answered with usage (so the call is billed) but the answer cannot be used (e.g. a refusal):
+    the cost guard settles the usage, the router tries the next provider."""
+
+    def __init__(self, message: str, input_tokens: int = 0, output_tokens: int = 0, model: str | None = None):
+        super().__init__(message)
+        self.input_tokens, self.output_tokens, self.model = input_tokens, output_tokens, model
 
 
 class CostBlocked(LLMError):

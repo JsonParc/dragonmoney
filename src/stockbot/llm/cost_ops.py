@@ -2,10 +2,13 @@
 
 /cost              the KRW sums against every limit, open/uncertain calls, locks, paid seats, verified free providers
 /costlock          lock paid calls and new buys now (no PIN: it only reduces spending)
-/costunlock manual|recovery   (PIN) lift one lock; recovery first puts lost spend back from the outside record
+/costunlock manual|restart|recovery [오늘 이번달 누적]   (PIN) lift one lock: restart = the per-start paid lock
+                   (C39); recovery puts lost spend back from the outside record, or - without a trustworthy
+                   record - from the amounts the user read on the provider consoles (KRW, or $ for USD)
 /costlimit daily|monthly|call|total <원>   (PIN) change one limit
 /paidseat <seat> on|off   (PIN) let a seat fall back to paid providers after every free one failed
-/freeverify <gemini|groq> <근거>|off   (PIN) count that provider as free for 90 days (evidence recorded)
+/freeverify <gemini|groq> <근거>|off   (PIN) count the CURRENT key of that provider as free for 90 days
+                   (evidence and key id recorded; another key needs a new verification)
 
 Settings changes are compare-and-set on the runtime revision (re-applied on a conflict). Cost locks are separate
 from the trading pause: /resume never lifts them.
@@ -18,7 +21,8 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 
-from stockbot.llm.budget import MANUAL, RECOVERY, LOCK_NAMES, won
+from stockbot.llm.budget import LOCK_NAMES, MANUAL, RECOVERY, RESTART, won
+from stockbot.llm.pricing import key_id
 from stockbot.models import LLMSpend
 from stockbot.secrets_filter import redact
 
@@ -30,7 +34,8 @@ LIMIT_FIELDS = {"daily": ("daily_cap_krw", "하루"), "하루": ("daily_cap_krw"
                 "total": ("total_cap_krw", "누적"), "누적": ("total_cap_krw", "누적")}
 LIMIT_MAX_KRW = 100_000_000
 LIMIT_USAGE = "사용법: /costlimit daily|monthly|call|total 금액(원)  예) /costlimit total 2000000 (PIN)"
-UNLOCK_USAGE = "사용법: /costunlock manual 또는 /costunlock recovery (PIN)"
+UNLOCK_USAGE = ("사용법: /costunlock manual | restart | recovery (PIN)\n"
+                "DB 밖 기록이 없을 때: /costunlock recovery 오늘 이번달 누적 (콘솔에서 확인한 금액, 원 또는 $)")
 PAID_USAGE = "사용법: /paidseat 좌석 on|off (PIN)  좌석: "
 FREE_USAGE = "사용법: /freeverify gemini|groq 확인 근거 (90일 유효) 또는 /freeverify gemini|groq off (PIN)"
 FREE_FAMILIES = ("gemini", "groq")
@@ -62,19 +67,25 @@ def cost_text(deps, now: datetime) -> str:
     lines.append("유료 AI: 꺼짐" if not cfg.paid_seats else
                  "유료 AI 허용 좌석: " + ", ".join(cfg.paid_seats) + " (무료가 모두 실패할 때만)")
     verified = [f"{k} (~{str(v.get('until', ''))[:10]})" for k, v in sorted(cfg.free_verified.items())
-                if isinstance(v, dict) and b.free_status(_Fam(k), now, cfg) == "FREE_VERIFIED"]
-    lines.append("무료 확인: " + (", ".join(verified) if verified else "없음 (무료 제공자도 목록 가격으로 예산에 계산)"))
+                if isinstance(v, dict) and b.free_status(_Fam(k, _key_of(deps, k)), now, cfg) == "FREE_VERIFIED"]
+    lines.append("무료 확인: " + (", ".join(verified) if verified else
+                                 "없음 (확인 전 무료 제공자는 유료로 취급: 유료 허용 좌석에서만)"))
     lines.append("실제 카드 청구액은 각 제공사 콘솔 기준입니다.")
     return "\n".join(lines)
 
 
 class _Fam:
-    """A stand-in client for free_status(): a free-tier provider family."""
+    """A stand-in client for free_status(): a free-tier provider family with its current key id."""
 
     is_free = True
 
-    def __init__(self, provider: str):
-        self.provider = provider
+    def __init__(self, provider: str, kid: str | None):
+        self.provider, self.key_id = provider, kid
+
+
+def _key_of(deps, fam: str) -> str | None:
+    """The id of the key the bot uses for a free-tier provider family (never the key itself)."""
+    return key_id(getattr(deps.settings, f"{fam}_key", None))
 
 
 def cost_lock(deps, now: datetime) -> str:
@@ -84,21 +95,53 @@ def cost_lock(deps, now: datetime) -> str:
             "해제: /costunlock manual (PIN). /resume으로는 풀리지 않습니다.")
 
 
-def parse_unlock(arg: str) -> str | None:
-    return {"manual": MANUAL, "recovery": RECOVERY}.get(arg.strip().lower())
+def _amount(text: str, fx: float) -> float | None:
+    t = text.replace(",", "").replace("원", "").strip()
+    usd = t.startswith("$")
+    try:
+        v = float(t.lstrip("$"))
+    except ValueError:
+        return None
+    v = v * fx if usd else v
+    return v if math.isfinite(v) and 0 <= v <= LIMIT_MAX_KRW * 10 else None
 
 
-def cost_unlock(deps, kind: str, now: datetime) -> str:
+def parse_unlock(arg: str, fx: float = 1500.0) -> tuple[str, tuple[float, float, float] | None] | None:
+    """('COST_MANUAL' | 'COST_RESTART' | 'COST_RECOVERY', amounts or None), or None for bad input."""
+    parts = arg.split()
+    if not parts:
+        return None
+    kind = {"manual": MANUAL, "restart": RESTART, "recovery": RECOVERY}.get(parts[0].lower())
+    if kind is None:
+        return None
+    if len(parts) == 1:
+        return kind, None
+    if kind != RECOVERY or len(parts) != 4:
+        return None
+    vals = [_amount(p, fx) for p in parts[1:]]
+    if any(v is None for v in vals) or not (vals[0] <= vals[1] <= vals[2]):
+        return None
+    return kind, (vals[0], vals[1], vals[2])
+
+
+def cost_unlock(deps, parsed: tuple[str, tuple | None], now: datetime) -> str:
     b = deps.budget
+    kind, amounts = parsed
     with deps.session_factory() as s:
         stored = b._stored_locks(s)
     if kind not in stored:
-        return f"{LOCK_NAMES.get(kind, kind)}이 걸려 있지 않습니다."
+        return f"{LOCK_NAMES.get(kind, kind)} 잠금이 걸려 있지 않습니다."
     if kind == RECOVERY:
-        msg = b.unlock_recovery(now)
+        ok, msg = b.unlock_recovery(now, amounts)
+        if not ok:
+            return msg
     else:
         b.clear_lock(kind)
-        msg = f"{LOCK_NAMES.get(kind, kind)}을 해제했습니다."
+        msg = f"{LOCK_NAMES.get(kind, kind)} 잠금을 해제했습니다."
+        if kind == RESTART:
+            sums = b.spend_krw(now)
+            msg += (f"\n봇 기록: 오늘 {won(sums['day'])} · 이번 달 {won(sums['month'])} · 누적 {won(sums['total'])} "
+                    f"— 제공사 콘솔 사용액과 크게 다르면 /costlock 후 /costunlock recovery 로 맞추세요.")
     log.warning(redact(f"cost lock {kind} lifted by the user"))
     left = b.locks(now)
     return msg + ("\n남은 잠금: " + "; ".join(str(v.get("reason")) for v in left.values()) if left else "")
@@ -163,17 +206,20 @@ def set_free_verified(deps, fam: str, evidence: str | None, now: datetime) -> st
     from stockbot.pause import update_runtime
 
     until = now + FREE_VALID
+    kid = _key_of(deps, fam)
+    if evidence is not None and kid is None:
+        return f"{fam} 키가 설정되어 있지 않아 확인할 키가 없습니다 (환경변수 STOCKBOT_{fam.upper()}_KEY)."
 
     def fn(cfg):
         v = dict(cfg.cost.free_verified)
         if evidence is None:
             v.pop(fam, None)
         else:
-            v[fam] = {"until": until.isoformat(), "evidence": evidence, "at": now.isoformat()}
+            v[fam] = {"until": until.isoformat(), "evidence": evidence, "at": now.isoformat(), "key_id": kid}
         cfg.cost.free_verified = v
     update_runtime(deps, fn)
     log.warning(redact(f"free status of {fam} {'cleared' if evidence is None else 'verified'} by the user"))
     if evidence is None:
         return f"{fam} 무료 확인을 지웠습니다. 이제 목록 가격으로 예산에 계산합니다."
-    return (f"{fam} 무료 확인: {evidence}\n90일 유효 (~{until.date().isoformat()}). 그 뒤에는 다시 확인할 때까지 "
-            f"목록 가격으로 예산에 계산합니다.")
+    return (f"{fam} 무료 확인 (지금 키 {kid[:6]}…): {evidence}\n90일 유효 (~{until.date().isoformat()}). 그 뒤나 키를 "
+            f"바꾸면 다시 확인할 때까지 유료로 취급합니다 (유료 허용 좌석에서만).")

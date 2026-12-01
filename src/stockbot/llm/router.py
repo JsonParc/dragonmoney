@@ -10,8 +10,8 @@ from typing import Callable, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from stockbot.config import RuntimeConfig, Settings
-from stockbot.llm.base import (AllProvidersFailed, CostBlocked, LLMClient, LLMError, LLMHalted, LLMRequest,
-                               LLMResponse, LLMUncertain)
+from stockbot.llm.base import (AllProvidersFailed, CostBlocked, LLMBilledFailure, LLMClient, LLMError, LLMHalted,
+                               LLMRequest, LLMResponse, LLMUncertain)
 from stockbot.llm.budget import BudgetTracker
 from stockbot.llm.cache import CachedClient
 from stockbot.llm.pricing import DEFAULT_MODELS, FREE_PROVIDERS, VISION_PROVIDERS
@@ -56,11 +56,18 @@ class LLMRouter:
         except Exception:  # noqa: BLE001 - unreadable: no paid call (fail closed)
             return False
 
-    def _ordered(self, seat_id: str) -> list[LLMClient]:
-        """Free providers first (in chain order), then paid ones only for a selected seat."""
+    def _is_free(self, client: LLMClient, now: datetime) -> bool:
+        """Free only while the user verified this key as free (C39): an unverified free-tier key is paid."""
+        try:
+            return self.budget.free_status(client, now) == "FREE_VERIFIED"
+        except Exception:  # noqa: BLE001 - unreadable: treat as paid (fail closed)
+            return False
+
+    def _ordered(self, seat_id: str, now: datetime) -> list[LLMClient]:
+        """Verified-free providers first (in chain order), then paid ones only for a selected seat."""
         chain = self.chains.get(seat_id, [])
-        frees = [c for c in chain if c.is_free]
-        paids = [c for c in chain if not c.is_free] if self._paid_allowed(seat_id) else []
+        frees = [c for c in chain if self._is_free(c, now)]
+        paids = [c for c in chain if c not in frees] if self._paid_allowed(seat_id) else []
         return frees + paids
 
     def _blocked(self) -> bool:
@@ -75,7 +82,7 @@ class LLMRouter:
         if self._blocked():
             raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (AI 호출 안 함)")
         errors: list[str] = []
-        for attempt, client in enumerate(self._ordered(seat_id)):
+        for attempt, client in enumerate(self._ordered(seat_id, now)):
             if self._blocked():  # again before every provider attempt: /stop may land mid-chain
                 raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (남은 AI 호출 중단)")
             r = req if (req.image_png is None or client.supports_image) else req.model_copy(update={"image_png": None})
@@ -94,6 +101,14 @@ class LLMRouter:
                 continue
             try:
                 resp = client.complete(r)
+            except LLMBilledFailure as e:  # billed but unusable (e.g. a refusal): settle its usage, try the next
+                try:
+                    self.budget.settle_usage(res, client.provider, client.model, e.input_tokens, e.output_tokens,
+                                             e.model)
+                except Exception as err:  # noqa: BLE001 - the row stays 'reserved' ('uncertain' at restart)
+                    log.error(redact(f"cost settle failed: {type(err).__name__}: {err}"))
+                errors.append(f"{client.provider}: {type(e).__name__}")
+                continue
             except LLMUncertain as e:  # maybe billed: the reservation stays counted
                 self.budget.uncertain(res)
                 errors.append(f"{client.provider}: {type(e).__name__}")

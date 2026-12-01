@@ -65,17 +65,21 @@ def test_verified_free_call_costs_nothing(session_factory):
     assert row.state == "settled" and row.cost_krw == 0 and row.free_status == "FREE_VERIFIED"
 
 
-def test_unverified_free_provider_is_priced_at_list_price(session_factory):
+def test_unverified_free_provider_is_treated_as_paid(session_factory):
+    """C39 (replaces 'priced at list price'): not called unless the seat may use paid providers."""
     b = tracker(session_factory, free_verified={})
-    LLMRouter({"s": [free(provider="gemini", model="gemini-2.5-flash")]}, b).complete("s", req(), NOW)
-    (row,) = rows(session_factory)
-    assert row.free_status == "UNKNOWN" and row.reserved_krw > 0 and row.cost_krw > 0
+    g = free(provider="gemini", model="gemini-2.5-flash")
+    with pytest.raises(LLMError):
+        LLMRouter({"s": [g]}, b).complete("s", req(), NOW)
+    assert g.calls == [] and rows(session_factory) == []
 
 
-def test_expired_free_verification_is_priced(session_factory):
+def test_expired_free_verification_is_treated_as_paid(session_factory):
     b = tracker(session_factory, free_verified={"gemini": {"until": "2026-11-01T00:00:00+00:00", "evidence": "x"}})
-    LLMRouter({"s": [free(provider="gemini", model="gemini-2.5-flash")]}, b).complete("s", req(), NOW)
-    assert rows(session_factory)[0].free_status == "UNKNOWN"
+    g = free(provider="gemini", model="gemini-2.5-flash")
+    with pytest.raises(LLMError):
+        LLMRouter({"s": [g]}, b).complete("s", req(), NOW)
+    assert g.calls == []
 
 
 def test_unknown_price_blocks_before_the_call(session_factory):
@@ -317,6 +321,7 @@ def test_startup_turns_reserved_into_uncertain_and_locks(tmp_path):
     sf = file_sf(tmp_path)
     b = tracker(sf, tmp_path, paid_seats=["s"])
     b.startup_check(NOW)
+    b.clear_lock("COST_RESTART")                                      # the user confirmed after the start
     res = b.reserve("s", paid(), req(), NOW)                          # process dies here
     b2 = tracker(sf, tmp_path, paid_seats=["s"])
     problems = b2.startup_check(NOW + timedelta(minutes=2))
@@ -329,9 +334,11 @@ def test_clean_restart_does_not_lock(tmp_path):
     sf = file_sf(tmp_path)
     b = tracker(sf, tmp_path, paid_seats=["s"])
     assert b.startup_check(NOW) == []
+    b.clear_lock("COST_RESTART")
     LLMRouter({"s": [paid()]}, b).complete("s", req(), NOW)
     b2 = tracker(sf, tmp_path, paid_seats=["s"])
-    assert b2.startup_check(NOW + timedelta(minutes=5)) == [] and b2.locks(NOW) == {}
+    assert b2.startup_check(NOW + timedelta(minutes=5)) == []
+    assert set(b2.locks(NOW)) == {"COST_RESTART"}                     # only the per-start paid lock (C39)
 
 
 def test_old_db_restored_under_a_newer_watermark_locks_and_unlock_restores_the_spend(tmp_path):
@@ -355,8 +362,8 @@ def test_old_db_restored_under_a_newer_watermark_locks_and_unlock_restores_the_s
         LLMRouter({"s": [p]}, b_old).complete("s", req(), NOW)
     assert p.calls == [] and b_old.buy_block_reason(NOW)
     assert LLMRouter({"s": [free()]}, b_old).complete("s", req(), NOW).text == "f"   # verified free still works
-    msg = b_old.unlock_recovery(NOW)
-    assert "보정" in msg and RECOVERY not in b_old.locks(NOW)
+    ok, msg = b_old.unlock_recovery(NOW)
+    assert ok and "보정" in msg and RECOVERY not in b_old.locks(NOW)
     assert b_old.spend_krw(NOW)["total"] == pytest.approx(total)      # the lost 3,000 won is back
 
 
@@ -409,7 +416,8 @@ def test_watermark_never_holds_secrets_or_moves_backwards(tmp_path):
     b.startup_check(NOW)
     _spend(b, 700)
     wm = json.loads((Path(tmp_path) / "cost_watermark.json").read_text(encoding="utf-8"))
-    assert set(wm) == {"db_id", "seq", "total_krw", "heartbeat_at"} and wm["total_krw"] == pytest.approx(700)
+    assert set(wm) == {"db_id", "seq", "total_krw", "days", "months", "heartbeat_at"}
+    assert wm["total_krw"] == pytest.approx(700) and sum(wm["days"].values()) == pytest.approx(700)
 
 
 # ------------------------------------------------------------------ legacy ledger
