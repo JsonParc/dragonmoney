@@ -30,7 +30,7 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
 }
 
 export function StatusStrip({ mode, failing }: { mode?: Mode; failing?: string[] }) {
-  const bad = !!failing?.length || mode?.paused;
+  const bad = !!failing?.length || mode?.paused || mode?.halted;
   return (
     <div className="strip">
       <span className={`dot ${bad ? "bad" : ""}`} aria-hidden />
@@ -38,7 +38,7 @@ export function StatusStrip({ mode, failing }: { mode?: Mode; failing?: string[]
         {mode ? `${mode.broker === "real" ? "실전" : "모의"} · ${mode.automation === "auto" ? "자동" : "반자동"}` : "불러오는 중"}
       </span>
       <span className="spacer" />
-      <span className="muted">{mode?.paused ? "정지됨" : failing?.length ? `장애: ${failing.join(", ")}` : "정상 작동"}</span>
+      <span className="muted">{mode?.halted ? "긴급 정지" : mode?.paused ? "매수 정지됨" : failing?.length ? `장애: ${failing.join(", ")}` : "정상 작동"}</span>
     </div>
   );
 }

@@ -411,14 +411,6 @@ class KisBroker:
         price = float(price_str)  # exactly what is sent, checked and stored
         if price <= 0:
             return self._reject(oid, f"지정가 계산 오류: {price_str}", "BAD_QUOTE")
-        if pre_send_check is not None:
-            try:
-                refusal = pre_send_check(intent, price)
-            except Exception as e:
-                refusal = (_guard_for(e), f"주문 전 점검 실패: {e}")
-            if refusal:
-                guard, reason = refusal if isinstance(refusal, tuple) else ("PRE_SEND", refusal)
-                return self._reject(oid, str(reason), guard)
         avg = None
         if side == "sell":
             try:
@@ -429,6 +421,15 @@ class KisBroker:
                 return self._reject(oid, f"보유 수량 부족: {t} 보유 {pos.qty if pos else 0}주 < 매도 {qty}주",
                                     "KIS_NO_POSITION")
             avg = pos.avg_price
+        # last check, after every KIS lookup (a /stop or pause may land while they run); nothing else before POST
+        if pre_send_check is not None:
+            try:
+                refusal = pre_send_check(intent, price)
+            except Exception as e:
+                refusal = (_guard_for(e), f"주문 전 점검 실패: {e}")
+            if refusal:
+                guard, reason = refusal if isinstance(refusal, tuple) else ("PRE_SEND", refusal)
+                return self._reject(oid, str(reason), guard)
         # commit 'sending' BEFORE the POST: a crash from here on can only ever become 'unknown'
         sent = self._now().astimezone(timezone.utc)  # actual send time (the caller's now may be stale)
         with self._session_factory() as s:

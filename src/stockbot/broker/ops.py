@@ -15,7 +15,7 @@ import contextlib
 import json
 import logging
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Literal
 
 from sqlalchemy import select, update
@@ -420,11 +420,51 @@ def resolve_order(deps, oid: int, action: str, now: datetime, qty: int | None = 
 LOSS_KEYS = {DAY_START_KEY: "하루 손실 기준값", LOSS_ALERT_KEY: "손실 알림 기록", REPAUSE_NOTE_KEY: "재정지 알림 기록"}
 
 
+def _baseline_state(rec, session_date: str) -> tuple[str, float | None]:
+    """('current', equity) for a readable record of this session, ('other', None) for a readable record of
+    another session, ('missing', None) when there is none, ('unreadable', None) otherwise."""
+    if rec is None:
+        return "missing", None
+    if not isinstance(rec, dict) or not isinstance(rec.get("date"), str):
+        return "unreadable", None
+    try:
+        date.fromisoformat(rec["date"])
+    except ValueError:
+        return "unreadable", None
+    eq = rec.get("equity")
+    if not (isinstance(eq, (int, float)) and not isinstance(eq, bool) and math.isfinite(eq)):
+        return "unreadable", None
+    return ("current", float(eq)) if rec["date"] == session_date else ("other", None)
+
+
+def _refuse_reset(deps, start: float) -> str:
+    cap = HardLimits.from_settings(deps.settings).max_daily_loss_usd
+    lines = ["하루 손실 한도는 텔레그램으로 풀 수 없습니다. 다음 장에 초기화됩니다.",
+             f"오늘 기준 평가금액 {usd(start)}" + (f" · 한도 {usd(cap)}" if isinstance(cap, (int, float)) else "")]
+    try:
+        equity = deps.real_broker.equity()
+        lines.append(f"현재 {usd(equity)} → 손실 {usd(max(start - equity, 0.0))}")
+    except Exception as e:  # noqa: BLE001 - the refusal stands; only the current number is missing
+        lines.append(redact(f"현재 평가금액을 읽지 못함: {type(e).__name__}"))
+    lines.append("한도를 바꾸려면 Render 환경변수 STOCKBOT_LIVE_MAX_DAILY_LOSS_USD (서비스 재시작).")
+    return "\n".join(lines)
+
+
 def reset_loss(deps, now: datetime) -> str:
-    """/resetloss (PIN): drop the daily-loss baseline and its alert markers so the next check (account sync or
-    the next live buy) takes the equity at that moment as the new baseline. Does not unpause."""
+    """/resetloss (PIN): only for an UNREADABLE (stuck) daily-loss baseline or one left from another session —
+    then the baseline and its alert markers are dropped so the next check re-baselines. A readable baseline of
+    the current session is the env-only daily loss limit working and is never cleared from Telegram (otherwise
+    /resetloss + /resume would re-baseline at the lowered equity and lift the cap). Does not unpause."""
+    with deps.session_factory() as s:
+        rec = get_kv(s, DAY_START_KEY)
+    state, start = _baseline_state(rec, loss_session_date(now).isoformat())
+    if state == "current":
+        log.warning("daily loss reset refused: the current session's baseline is readable")
+        return _refuse_reset(deps, start)
     with deps.session_factory() as s:
         old = {k: get_kv(s, k) for k in LOSS_KEYS}
+        if get_kv(s, DAY_START_KEY) != rec:  # changed meanwhile (e.g. a sync re-baselined): decide again
+            return "하루 손실 기록이 방금 바뀌었습니다. 다시 /resetloss 하세요."
         for k, v in old.items():
             if v is not None:
                 set_kv(s, k, None)

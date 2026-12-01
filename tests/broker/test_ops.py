@@ -435,14 +435,19 @@ def test_duplicate_telegram_update_handled_once():
     assert p.offset == 8
 
 
-def test_duplicate_update_in_one_batch_and_after_restart():
+def test_duplicate_update_in_one_batch():
     upd = {"update_id": 7, "message": {"chat": {"id": 111}, "text": "/pause"}}
     svc = CountingSvc()
     TelegramPoller("TOKEN", svc, client=_bot_client([[upd, dict(upd)]])).poll_once()
     assert svc.calls == [(111, "/pause")]
 
+
+def test_update_id_reset_after_a_quiet_week_is_handled():
+    """Telegram picks a random next update_id after >= 1 week without updates: a lower id that was never seen
+    is a new update (e.g. /stop from the barracks), not a duplicate."""
+
     class Store:
-        saved = 8
+        saved = 1000
 
         def load(self):
             return self.saved
@@ -450,9 +455,14 @@ def test_duplicate_update_in_one_batch_and_after_restart():
         def save(self, v):
             self.saved = v
 
-    svc2 = CountingSvc()
-    TelegramPoller("TOKEN", svc2, client=_bot_client([[upd]]), offset_store=Store()).poll_once()
-    assert svc2.calls == []                                    # handled before the restart (offset 8)
+    upd = {"update_id": 7, "message": {"chat": {"id": 111}, "text": "/stop"}}
+    store, svc = Store(), CountingSvc()
+    p = TelegramPoller("TOKEN", svc, client=_bot_client([[upd], [upd]]), offset_store=store)
+    p.poll_once()
+    assert svc.calls == [(111, "/stop")]
+    assert p.offset == 8 and store.saved == 8                  # the new sequence continues from here
+    p.poll_once()                                              # the same update again: dropped
+    assert svc.calls == [(111, "/stop")]
 
 
 def test_seen_update_ids_are_bounded():
@@ -614,6 +624,29 @@ def test_resetloss_clears_a_stuck_baseline():
     assert read_kv(d, "kis_day_start")["equity"] == pytest.approx(512.30)
 
 
+def test_resetloss_cannot_lift_a_real_loss():
+    """A readable baseline of the current session over the cap is the env-only limit working: not resettable."""
+    d, sw, fake, clock = live_setup()
+    baseline = {"date": "2026-12-01", "equity": 600.0}         # equity now $512.30: loss $87.70 > $30
+    kv(d, "kis_day_start", baseline)
+    assert daily_loss_guard(d, sw.live, NOW) is True and d.runtime().mode.paused
+    svc = CommandService(d, d.settings)
+    ask(svc, "/resetloss")
+    text = ask(svc, "1234")
+    assert "텔레그램으로 풀 수 없습니다" in text and "다음 장" in text and "$30" in text and "$87.70" in text
+    assert read_kv(d, "kis_day_start") == baseline
+    ask(svc, "/resume")
+    ask(svc, "1234")
+    assert daily_loss_guard(d, sw.live, NOW) is True and d.runtime().mode.paused   # buys stay paused
+
+
+def test_resetloss_clears_a_record_of_another_session():
+    d, sw, fake, clock = live_setup()
+    kv(d, "kis_day_start", {"date": "2026-11-27", "equity": 900.0})
+    assert "지웠습니다" in reset_loss(d, NOW)
+    assert read_kv(d, "kis_day_start") is None
+
+
 def test_resetloss_needs_pin():
     d, sw, fake, clock = live_setup()
     kv(d, "kis_day_start", {"date": "x"})
@@ -697,8 +730,29 @@ def test_stop_during_send_blocks_a_live_ordinary_sell_but_not_stop_loss():
     assert res.status == "open" and len(fake.calls_to(ORDER_PATH)) == 1
 
 
+def test_stop_during_the_sell_position_lookup_blocks_a_live_ordinary_sell():
+    from stockbot.telegram.commands import set_halted
+
+    d, sw, fake, clock = live_setup(holdings=[("AAPL", 2, "50.0", "50.00")])
+    add_row(d, "filled", qty=2, fill_qty=2, fill_price=50.0, message="ODNO=0000555;ODT=20261201")
+    assert sw.sync(NOW)
+
+    def balance(call):                                         # /stop lands during the KIS balance lookup
+        set_halted(d)
+        return 200, balance_body([("AAPL", 2, "50.0", "50.00")]), {}
+
+    fake.set("GET", BALANCE_PATH, handler=balance)
+    sw.live.invalidate()
+    res = sw.place(_sell("s1"), NOW)
+    assert res.status == "rejected" and res.guard == "HALTED"
+    assert fake.calls_to(ORDER_PATH) == []
+
+
 # ------------------------------------------------------------------ secret-leak sweep
-def test_no_secret_anywhere_after_full_flow(caplog, tmp_path):
+def test_no_secret_anywhere_after_full_flow(caplog, tmp_path, monkeypatch, capsys):
+    import stockbot.__main__ as cli
+    from kis_fake import order_error_body
+
     install_log_filter()
     caplog.set_level(logging.DEBUG)
     d, sw, fake, clock = live_setup(holdings=[])
@@ -739,6 +793,30 @@ def test_no_secret_anywhere_after_full_flow(caplog, tmp_path):
     say("/resetloss")
     say("1234")
     say("/kischeck")
+    # a forced stop-loss sell that KIS rejects with an error text echoing the key, secret and token
+    add_row(d, "filled", ticker="NVDA", fill_qty=1, fill_price=50.0, message="ODNO=0000556;ODT=20261201")
+    fake.set("GET", BALANCE_PATH, body=balance_body([("NVDA", 1, "50.0", "50.00")]))
+    sw.live.invalidate()
+    fake.queue("POST", ORDER_PATH, body=order_error_body(
+        msg1=f"bad appkey {LIVE_KEY} appsecret {LIVE_SECRET} token {fake.issued_token}"))
+    stop = sw.place(OrderIntent(ticker="NVDA", side="sell", qty=1, kind="stop_loss", reason="t",
+                                idempotency_key="stop:NVDA"), clock.now())
+    assert stop.status == "rejected"
+    notify_stop_loss_updates(d, clock.now())
+    assert any("***" in t for t in texts(d, "강제 손절 거절"))
+    # a live round trip (its output) and the CLI check (stdout)
+    trip = roundtrip(d, "AAPL", "live", clock.now, clock.wait, timeout_s=30)
+    monkeypatch.setattr(cli, "_kis_deps", lambda: d)
+    capsys.readouterr()
+    cli.main(["--kis-check", "--kis-env", "live"])
+    cli_out = capsys.readouterr().out
+    # the web resolve response
+    web_row = add_row(d, "unknown", ticker="AMZN", message="SENT=2026-12-01T15:30:00+00:00")
+    c = TestClient(create_app(d, d.settings, static_dir=None, now_fn=clock.now))
+    assert c.post("/api/login", json={"password": "pw"}).status_code == 200
+    web = c.post(f"/api/orders/{web_row}/resolve", json={"action": "cancelled", "pin": "1234"})
+    assert web.status_code == 200
+    say("/stop")
     snap = gzip.decompress(make_snapshot(d.session_factory, tmp_path, clock.now()).read_bytes())  # backup
     raw = d.session_factory.kw["bind"].raw_connection()
     try:
@@ -747,9 +825,12 @@ def test_no_secret_anywhere_after_full_flow(caplog, tmp_path):
         raw.close()
     assert fake.token_issues >= 1 and lost is not None
     secrets = [LIVE_KEY, LIVE_SECRET] + [f"fake-access-token-{k:04d}-abcdef" for k in range(1, fake.token_issues + 1)]
-    places = {"db dump": dump, "log": caplog.text, "notifier": "\n".join(m.text for m in d.notifier.messages),
-              "replies": "\n".join(replies)}
-    assert "토큰 OK" in places["replies"] and "/resolve" in places["replies"]
+    raw_records = "\n".join(f"{r.msg} {r.args!r} {r.exc_text or ''} {r.stack_info or ''}" for r in caplog.records)
+    places = {"db dump": dump, "log": caplog.text, "raw log records": raw_records,
+              "notifier": "\n".join(m.text for m in d.notifier.messages), "replies": "\n".join(replies),
+              "round trip": "\n".join(trip), "cli": cli_out, "web resolve": web.text}
+    assert "토큰 OK" in places["replies"] and "/resolve" in places["replies"] and "긴급 정지" in places["replies"]
+    assert trip and "통과" in cli_out and "정리" in web.json()["message"]
     for where, text in places.items():
         for s in secrets:
             assert s not in text, f"{s!r} leaked into {where}"

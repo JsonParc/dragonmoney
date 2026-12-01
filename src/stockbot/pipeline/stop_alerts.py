@@ -19,7 +19,8 @@ NOTIFIED_KEY = "stop_loss_notified"  # order ids whose final notice was delivere
 NOTIFIED_KEEP = 500
 OUTBOX_KEY = "stop_loss_outbox"      # decision notices whose send failed, retried on the next run
 OUTBOX_KEEP = 50
-LOOKBACK = timedelta(days=3)         # older rows are never announced (no flood after a deploy)
+LOOKBACK = timedelta(days=3)         # older rows are never announced
+FIRST_RUN_QUIET = timedelta(hours=1)  # first run ever: rows created before this are recorded, not announced
 FINAL_STATUSES = ("filled", "expired", "rejected", "cancelled")
 LIVE_BROKERS = ("kis_live",)
 
@@ -149,11 +150,15 @@ def notify_stop_loss_updates(deps, now: datetime) -> int:
         flushed = 0
     since = naive_utc(now - LOOKBACK)
     with deps.session_factory() as s:
-        done = get_kv(s, NOTIFIED_KEY)
-        done = [x for x in done if isinstance(x, int)] if isinstance(done, list) else []
+        raw = get_kv(s, NOTIFIED_KEY)
+        done = [x for x in raw if isinstance(x, int)] if isinstance(raw, list) else []
         rows = s.execute(select(OrderRow).where(OrderRow.kind == "stop_loss", OrderRow.side == "sell",
                                                 OrderRow.status.in_(FINAL_STATUSES), OrderRow.created_at >= since)
                          .order_by(OrderRow.id)).scalars().all()
+    first_run = raw is None
+    if first_run:  # first run after this feature was deployed: older outcomes are history, not news
+        quiet_before = naive_utc(now - FIRST_RUN_QUIET)
+        done += [r.id for r in rows if r.created_at is not None and r.created_at < quiet_before]
     seen, sent = set(done), 0
     for r in rows:
         if r.id in seen:
@@ -162,7 +167,7 @@ def notify_stop_loss_updates(deps, now: datetime) -> int:
             done.append(r.id)
             seen.add(r.id)
             sent += 1
-    if sent:
+    if sent or first_run:
         with deps.session_factory() as s:
             set_kv(s, NOTIFIED_KEY, done[-NOTIFIED_KEEP:])
             s.commit()

@@ -38,9 +38,15 @@ export default function Dashboard({ dash }: { dash: Dash | null; refresh: () => 
   const costRatio = dash.cost.cap ? dash.cost.spend / dash.cost.cap : 0;
   return (
     <>
-      {(dash.pending_count > 0 || dash.mode.paused) && (
+      {(dash.pending_count > 0 || dash.mode.paused || dash.mode.halted) && (
         <section className="panel decide" style={{ marginTop: 16 }}>
-          {dash.mode.paused ? (
+          {dash.mode.halted ? (
+            <>
+              <h2>긴급 정지 중이에요</h2>
+              <p>{dash.mode.halt_reason ?? "사용자 긴급 정지"} — 토론·AI·매수·일반 매도를 멈췄어요. 강제 손절은 계속돼요.</p>
+              <Link to="/settings" className="btn">설정에서 긴급 정지 해제</Link>
+            </>
+          ) : dash.mode.paused ? (
             <>
               <h2>신규 매수가 멈춰 있어요</h2>
               <p>{dash.mode.pause_reason ?? "사용자 정지"}</p>

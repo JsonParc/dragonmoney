@@ -357,12 +357,16 @@ def test_stop_mid_news_watch_starts_no_further_emergency_debate():
 def test_no_llm_call_starts_after_stop_mid_debate():
     deps = make_deps()
     router = deps.engine.router
-    router.blocked_fn = lambda: trading_halted(deps.runtime())  # what build_router wires in the app
+    # the app wires the persisted halt here (build_router; tested in test_router_refuses_every_call_while_halted).
+    # A flag stands in for it: the seats run in worker threads and the in-memory test DB shares one connection
+    # across threads, so a DB write from a worker thread is not reliable here.
+    halted = {"on": False}
+    router.blocked_fn = lambda: halted["on"]
     first = router.chains[SEAT_IDS[0]][0]
     orig = first.complete
 
     def complete(req):
-        set_halted(deps)                                       # /stop during the first LLM call
+        halted["on"] = True                                    # /stop during the first LLM call
         return orig(req)
 
     first.complete = complete
@@ -477,6 +481,70 @@ def test_raising_notifier_never_breaks_the_stop_loss_notices():
     assert notify_stop_loss_updates(deps, OPEN) == 0
     deps.notifier = ok
     assert notify_stop_loss_updates(deps, OPEN) == 1
+
+
+# ------------------------------------------------------------------ review fix round 1
+def test_stop_just_before_risk_check_stages_no_debate_orders():
+    deps = make_deps()
+    real = deps.health.degraded
+
+    def degraded():                                            # /stop lands after the debates, before apply_risk
+        set_halted(deps)
+        return real()
+
+    deps.health.degraded = degraded
+    rep = DailyCycle(deps).post_close(SESSION, NOW)
+    assert rep.debates                                         # the debates had finished
+    assert [o for o in staged_orders(deps) if o.kind != "stop_loss"] == []
+
+
+def test_a_failing_stop_loss_notice_never_skips_the_rest_of_the_cycle(monkeypatch):
+    import stockbot.pipeline.daily as daily
+
+    def boom(*a, **k):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(daily, "notify_stop_loss_decided", boom)
+    monkeypatch.setattr(daily, "notify_stop_loss_updates", boom)
+    deps = make_deps()
+    seed_position(deps, "UP3", 3, 150.0)
+    cycle = DailyCycle(deps)
+    cycle.post_close(SESSION, NOW)
+    assert cycle.done("post_close", SESSION)                   # done-mark and snapshot still written
+    from stockbot.models import EquitySnapshot
+
+    with deps.session_factory() as s:
+        assert s.get(EquitySnapshot, SESSION) is not None
+    polled = []
+    monkeypatch.setattr(NewsWatcher, "poll", lambda self, now: polled.append(now) or [])
+    cycle.pre_open(OPEN_DAY, OPEN)
+    assert polled == [OPEN]                                    # the news poll still runs
+    deps.clock.now = OPEN
+    cycle.at_open(OPEN_DAY, OPEN)
+    assert cycle.done("open", OPEN_DAY)
+    assert order(deps, "stop:UP3:2024-06-03").status == "filled"
+
+
+def test_first_run_does_not_announce_old_stop_loss_rows():
+    from datetime import datetime, timezone
+
+    deps = make_deps()
+    now = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+    with deps.session_factory() as s:
+        for k, age in enumerate((timedelta(days=2), timedelta(hours=30))):
+            s.add(OrderRow(idempotency_key=f"old:{k}", ticker="UP3", side="sell", qty=1, kind="stop_loss",
+                           status="filled", fill_qty=1, fill_price=90.0, broker="paper", reason="x",
+                           created_at=(now - age).replace(tzinfo=None)))
+        s.commit()
+    assert notify_stop_loss_updates(deps, now) == 0            # first run after the deploy: no flood
+    assert texts(deps, "강제 손절") == []
+    with deps.session_factory() as s:
+        s.add(OrderRow(idempotency_key="new", ticker="UP4", side="sell", qty=1, kind="stop_loss", status="filled",
+                       fill_qty=1, fill_price=90.0, broker="paper", reason="x",
+                       created_at=(now - timedelta(minutes=5)).replace(tzinfo=None)))
+        s.commit()
+    assert notify_stop_loss_updates(deps, now) == 1
+    assert len(texts(deps, "강제 손절 체결")) == 1 and "UP4" in texts(deps, "강제 손절 체결")[0]
 
 
 def test_telegram_notifier_reports_delivery():

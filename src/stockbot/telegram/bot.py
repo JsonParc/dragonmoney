@@ -105,8 +105,9 @@ SEEN_MAX = 1000  # update ids remembered in memory (on top of the persisted offs
 class TelegramPoller:
     """Long-polls getUpdates and routes messages / button presses to a CommandService.
 
-    Each update is handled at most once: an update_id below the persisted offset or among the last
-    SEEN_MAX handled ids is dropped (Telegram may deliver the same update again after a network error)."""
+    Each update is handled at most once: an update_id among the last SEEN_MAX handled ids is dropped (Telegram
+    may deliver the same update again after a network error). Ids below the persisted offset that were never
+    handled are a new sequence (Telegram restarts ids randomly after a week of silence) and are handled."""
 
     def __init__(self, token: str, service, client: httpx.Client | None = None, poll_timeout: int = 25,
                  offset_store=None):
@@ -135,13 +136,20 @@ class TelegramPoller:
             if not isinstance(uid, int) or isinstance(uid, bool):
                 log.warning("telegram update without a valid update_id dropped")
                 continue
-            duplicate = uid < self.offset or uid in self._seen_set
-            self.offset = max(self.offset, uid + 1)
-            if self.offset_store:
-                self.offset_store.save(self.offset)
-            if duplicate:
+            if uid in self._seen_set:  # the only duplicate test: ids are not monotonic forever (see below)
+                self.offset = max(self.offset, uid + 1)
+                if self.offset_store:
+                    self.offset_store.save(self.offset)
                 log.info("telegram update %s already handled; dropped", uid)
                 continue
+            if uid < self.offset:
+                # Telegram picks a random next update_id after a week or more without updates. A lower id we
+                # never handled is a new sequence: handle it and continue from it (never drop a /stop).
+                log.warning("telegram update_id went back (%s < offset %s): new sequence, offset reset", uid,
+                            self.offset)
+            self.offset = uid + 1
+            if self.offset_store:
+                self.offset_store.save(self.offset)
             self._remember(uid)
             try:
                 if "message" in u:

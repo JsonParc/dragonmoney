@@ -110,6 +110,8 @@ KIS Developers에서 키를 재발급하고 Render 환경변수를 바꾸세요.
 2. 실계좌: `.env`에 실전 키 3개, `STOCKBOT_LIVE_TRADING_ENABLED=true` → `start.bat --kis-check --kis-env live` →
    PC에서 봇을 띄워 관리페이지 설정에서 브로커를 실전으로 (PIN; 서버가 같은 텔레그램 봇을 쓰고 있으면 텔레그램 대신 관리페이지로) →
    봇을 끄고 미국 장중에 `start.bat --kis-roundtrip <저가 종목> --kis-env live`.
+   봇이 정상 종료되지 않았다면(창을 강제로 닫음, 정전 등) 실전 주문 잠금이 남아 있으니 **최대 10분 기다린 뒤** 실행하세요
+   (그 전에는 "다른 인스턴스가 실전 주문 중"으로 거부되고 아무것도 보내지 않습니다).
    실전 왕복은 봇과 똑같이 계좌 동기화 → 실전 잠금 → 하드 리밋을 거칩니다. 잠금이 닫혀 있으면 이유를 출력하고 아무것도 보내지 않습니다.
    KIS 앱에 체결 2건이 보이면 성공.
 3. 테스트가 끝나면 PC `.env`에서 실전 키와 `STOCKBOT_LIVE_TRADING_ENABLED`를 지우고, `/mode paper`로 돌려놓습니다.

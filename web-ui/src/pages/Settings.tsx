@@ -5,7 +5,7 @@ import { PinModal, Toast, useLoad } from "../components";
 import { siteMode } from "../site";
 
 type Runtime = {
-  mode: { broker: string; automation: string; paused: boolean; pause_reason: string | null };
+  mode: { broker: string; automation: string; paused: boolean; pause_reason: string | null; halted?: boolean; halt_reason?: string | null };
   budget_usd: number; rebuy_auto: boolean; severity_threshold: number;
   risk: Record<string, number>; cost: { monthly_cap_usd: number };
   rules_paper: Rules; rules_real: Rules;
@@ -69,10 +69,12 @@ export default function Settings({ onChange }: { onChange: () => void }) {
               : save({ mode: { automation: "semi" } }, "자동 모드를 껐어요")} />
         </label>
         <label className="switch">
-          <span>신규 매수 정지<div className="sub muted">{rt.mode.paused ? rt.mode.pause_reason ?? "정지됨" : "손절·방어 매도는 계속 동작해요."}</div></span>
-          <input type="checkbox" checked={rt.mode.paused} onChange={(e) =>
+          <span>{rt.mode.halted ? "긴급 정지 중" : "신규 매수 정지"}<div className="sub muted">{rt.mode.halted
+            ? `${rt.mode.halt_reason ?? "긴급 정지"} · 끄면 긴급 정지 해제 + 매수 재개 (PIN)`
+            : rt.mode.paused ? rt.mode.pause_reason ?? "정지됨" : "손절·방어 매도는 계속 동작해요."}</div></span>
+          <input type="checkbox" checked={rt.mode.paused || !!rt.mode.halted} onChange={(e) =>
             e.target.checked ? save({ mode: { paused: true, pause_reason: "웹에서 정지" } }, "신규 매수를 멈췄어요")
-              : withPin("매수 재개", { mode: { paused: false } })} />
+              : withPin(rt.mode.halted ? "긴급 정지 해제 · 매수 재개" : "매수 재개", { mode: { paused: false, halted: false } })} />
         </label>
         <div className="switch">
           <span>브로커<div className="sub muted">{rt.mode.broker === "real" ? "실전 계좌" : "모의투자"}{!data.real_broker_configured && " · 실전 계좌 미연결"}</div></span>

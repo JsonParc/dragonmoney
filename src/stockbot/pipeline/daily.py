@@ -1,6 +1,7 @@
 """The daily cycle: post-close debates -> staged orders -> execution at the open (spec §7.8)."""
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta
 
 from pydantic import BaseModel
@@ -14,9 +15,12 @@ from stockbot.pipeline.news_watch import ingest_news
 from stockbot.pipeline.stop_alerts import notify_stop_loss_decided, notify_stop_loss_updates
 from stockbot.risk.guards import check_churn, check_consecutive_losses, check_daily_limits
 from stockbot.risk.rules import apply_risk, circuit_breaker_tripped, decision_to_intents, forced_stop_losses
+from stockbot.secrets_filter import redact
 from stockbot.settings_store import get_kv, set_kv
 from stockbot.signals.screener import screen
 from stockbot.data.universe import sector_of
+
+log = logging.getLogger(__name__)
 
 HISTORY_DAYS = 420
 # buy orders that are (or may be) on their way: live rows add sending/executing/unknown/cancelling
@@ -240,20 +244,31 @@ class DailyCycle:
         if d.health.degraded():
             rep.notes.append("데이터/LLM 장애 지속: 신규 매수 제외 (" + ", ".join(d.health.failing()) + ")")
             intents = [i for i in intents if i.side == "sell"]
+        pending = self._pending_buys()
+        cfg = d.runtime()  # fresh right before the risk check: a /stop or pause during this run applies here
         out = apply_risk(intents, pf, mkt, cfg.budget_usd, cfg.risk, cfg.mode, circuit_breaker_tripped(pf, cfg.risk),
-                         cfg.active_rules(), pending=self._pending_buys())
+                         cfg.active_rules(), pending=pending)
         accepted, capped = cap_daily_buys(out.accepted, mkt, cfg)
         rep.rejected = [(i.ticker, why) for i, why in out.rejected] + [(i.ticker, why) for i, why in capped]
         out.accepted = accepted
         expires = trading_session(next_trading_day(session_date)).open_kst
         staged = d.executor.stage(out.accepted, cfg.mode, cfg.rebuy_auto, expires)
         rep.staged = staged.staged_ids
-        notify_stop_loss_decided(d, staged.staged_ids, pf, cfg)
-        notify_stop_loss_updates(d, now)  # live orders finalised at the top of this run
+        self._notices(lambda: notify_stop_loss_decided(d, staged.staged_ids, pf, cfg))
+        self._notices(lambda: notify_stop_loss_updates(d, now))  # live orders finalised at the top of this run
         self._snapshot(session_date, pf)
         self._mark("post_close", session_date)
         self._budget_alert(now)
         return rep
+
+    @staticmethod
+    def _notices(fn) -> None:
+        """Stop-loss notices never break the cycle (done-mark, snapshot, news poll): failures are logged and
+        the undelivered notices are retried on the next run."""
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            log.error(redact(f"stop-loss notice step failed: {type(e).__name__}: {e}"))
 
     def _snapshot(self, session_date: date, pf) -> None:
         from stockbot.models import EquitySnapshot
@@ -274,7 +289,7 @@ class DailyCycle:
             live.sync(now)
         else:
             self._reconcile_live(now)
-        notify_stop_loss_updates(self.d, now)  # the sync may have recorded stop-loss fills
+        self._notices(lambda: notify_stop_loss_updates(self.d, now))  # the sync may have recorded stop-loss fills
         return NewsWatcher(self.d).poll(now)
 
     def at_open(self, session_date: date, now: datetime, final: bool = False):
@@ -307,5 +322,5 @@ class DailyCycle:
         rejected = [r for r in results if r.status == "rejected"]
         if rejected:
             self.d.notifier.send("⚠️ 주문 거절\n" + "\n".join(f"- {r.ticker}: {r.message}" for r in rejected))
-        notify_stop_loss_updates(self.d, now)
+        self._notices(lambda: notify_stop_loss_updates(self.d, now))
         return results

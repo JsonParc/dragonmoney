@@ -35,7 +35,10 @@ export const api = {
   patch: <T,>(p: string, b: unknown) => call<T>("PATCH", p, b),
 };
 
-export type Mode = { broker: "paper" | "real"; automation: "semi" | "auto"; paused: boolean; pause_reason: string | null };
+export type Mode = {
+  broker: "paper" | "real"; automation: "semi" | "auto"; paused: boolean; pause_reason: string | null;
+  halted?: boolean; halt_reason?: string | null;  // /stop emergency halt (older state files lack it)
+};
 export type Position = { ticker: string; qty: number; avg_price: number; last_price: number; pnl_pct: number; value: number };
 export type Dashboard = {
   equity: number; cash: number; peak_equity: number; budget_usd: number; positions: Position[]; mode: Mode;
