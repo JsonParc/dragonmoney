@@ -119,6 +119,40 @@ def _drive_auth() -> int:
     return 0
 
 
+def _kis_deps():
+    from stockbot.app_factory import build_deps
+    from stockbot.config import Settings
+
+    return build_deps(Settings())
+
+
+def _kis_cli(a) -> int:
+    """--kis-check / --kis-roundtrip TICKER, against --kis-env mock (default) or live. A live round trip goes
+    through the bot's own SwitchingBroker and live gate; when the gate is closed it prints why and exits 1."""
+    import time
+    from datetime import timezone
+
+    from stockbot.broker.ops import kis_check, roundtrip
+
+    deps = _kis_deps()
+
+    def now_fn():
+        return datetime.now(timezone.utc)
+
+    if a.kis_check:
+        ok, lines = kis_check(deps, a.kis_env, now_fn())
+        print("\n".join(lines))
+        return 0 if ok else 1
+    try:
+        lines = roundtrip(deps, a.kis_roundtrip, a.kis_env, now_fn, time.sleep)
+    finally:
+        release = getattr(deps.broker, "release_lease", None)
+        if callable(release):  # the running bot (if any) can take over live trading at once
+            release()
+    print("\n".join(lines))
+    return 0 if lines.ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="stockbot")
     p.add_argument("--dry-run", action="store_true", help="오늘·내일 스케줄과 상태만 출력")
@@ -129,6 +163,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--export-demo", metavar="FILE", help="가짜 데이터로 만든 학습 파일 (정적 사이트 기본 화면용)")
     p.add_argument("--drive-auth", action="store_true", help="구글 드라이브 백업용 refresh token 발급 (PC에서 한 번)")
     p.add_argument("--backup-now", action="store_true", help="지금 바로 백업 (설정된 드라이브/텔레그램으로)")
+    p.add_argument("--kis-check", action="store_true", help="KIS 연결 점검 (읽기 전용: 토큰·잔고·현금·시세)")
+    p.add_argument("--kis-roundtrip", metavar="TICKER",
+                   help="KIS 1주 왕복 테스트: 매수 → 체결 확인 → 체결된 수량만 매도 (미국 장중에만)")
+    p.add_argument("--kis-env", choices=["mock", "live"], default="mock",
+                   help="--kis-check / --kis-roundtrip 대상: mock(모의투자, 기본) 또는 live(실계좌, 실전 잠금 그대로 적용)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     a = p.parse_args(argv)
@@ -151,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
         res = build_deps(Settings()).backup.run(datetime.now(timezone.utc), "수동")
         print("백업 완료:" if res.ok else "백업 실패:", res.name or res.error)
         return 0 if res.ok else 1
+    if a.kis_check or a.kis_roundtrip:
+        return _kis_cli(a)
     if a.export or a.import_file or a.export_demo:
         return _state_cli(a)
 

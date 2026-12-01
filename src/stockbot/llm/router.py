@@ -4,12 +4,12 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from typing import TypeVar
+from typing import Callable, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from stockbot.config import RuntimeConfig, Settings
-from stockbot.llm.base import AllProvidersFailed, LLMClient, LLMError, LLMRequest, LLMResponse
+from stockbot.llm.base import AllProvidersFailed, LLMClient, LLMError, LLMHalted, LLMRequest, LLMResponse
 from stockbot.llm.budget import BudgetTracker
 from stockbot.llm.cache import CachedClient
 from stockbot.llm.pricing import DEFAULT_MODELS, FREE_PROVIDERS, VISION_PROVIDERS
@@ -36,11 +36,25 @@ PAID_TAIL = ["openai", "anthropic"]
 
 
 class LLMRouter:
-    def __init__(self, chains: dict[str, list[LLMClient]], budget: BudgetTracker):
+    def __init__(self, chains: dict[str, list[LLMClient]], budget: BudgetTracker,
+                 blocked_fn: Callable[[], bool] | None = None):
         self.chains = chains
         self.budget = budget
+        # checked before EVERY call (not once per run): True -> LLMHalted, nothing is sent. The app wires the
+        # /stop emergency halt here; a failing check counts as blocked (fail closed).
+        self.blocked_fn = blocked_fn
+
+    def _blocked(self) -> bool:
+        if self.blocked_fn is None:
+            return False
+        try:
+            return bool(self.blocked_fn())
+        except Exception:  # noqa: BLE001
+            return True
 
     def complete(self, seat_id: str, req: LLMRequest, now: datetime) -> LLMResponse:
+        if self._blocked():
+            raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (AI 호출 안 함)")
         errors: list[str] = []
         for client in self.chains.get(seat_id, []):
             if not self.budget.allow(client, now):
@@ -122,4 +136,12 @@ def build_router(settings: Settings, runtime_cfg: RuntimeConfig, session_factory
             if built[n] is not None and built[n] not in chain:
                 chain.append(built[n])
         chains[seat] = chain
-    return LLMRouter(chains, BudgetTracker(session_factory, runtime_cfg.cost))
+
+    def halted() -> bool:  # read fresh for every call: /stop takes effect mid-debate
+        from stockbot.config import trading_halted
+        from stockbot.settings_store import load_runtime
+
+        with session_factory() as s:
+            return trading_halted(load_runtime(s))
+
+    return LLMRouter(chains, BudgetTracker(session_factory, runtime_cfg.cost), blocked_fn=halted)

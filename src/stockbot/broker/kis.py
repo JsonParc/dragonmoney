@@ -275,11 +275,12 @@ class KisBroker:
             self._alerted.add(key)
             return
         try:
-            self._notifier.send(redact(text))
+            delivered = self._notifier.send(redact(text)) is not False  # False = not delivered: retry later
         except Exception as e:
             log.warning(redact(f"KIS alert failed: {type(e).__name__}"))
             return
-        self._alerted.add(key)
+        if delivered:
+            self._alerted.add(key)
 
     # ------------------------------------------------------------ order rows
     @staticmethod

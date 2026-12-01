@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import deque
 from datetime import datetime, timezone
 
 import httpx
@@ -27,19 +28,29 @@ class TelegramNotifier:
         r = self.client.post(API.format(token=self.token, method=method), json=payload)
         return r.json() if r.content else {}
 
-    def send_to(self, chat_id: int, text: str, buttons: list[tuple[str, str]] | None = None) -> None:
+    def send_to(self, chat_id: int, text: str, buttons: list[tuple[str, str]] | None = None) -> bool:
+        """True only when Telegram confirmed the message ({"ok": true}). Never raises."""
         payload = {"chat_id": chat_id, "text": text[:4096]}
         kb = _keyboard(buttons)
         if kb:
             payload["reply_markup"] = kb
         try:
-            self._call("sendMessage", payload)
-        except httpx.HTTPError as e:
-            log.warning("telegram send failed: %s", e)
+            resp = self._call("sendMessage", payload)
+        except (httpx.HTTPError, ValueError) as e:
+            log.warning("telegram send failed: %s", type(e).__name__)
+            return False
+        if not (isinstance(resp, dict) and resp.get("ok") is True):
+            log.warning("telegram send not confirmed: %s", resp.get("description") if isinstance(resp, dict) else "")
+            return False
+        return True
 
-    def send(self, text: str, buttons: list[tuple[str, str]] | None = None) -> None:
+    def send(self, text: str, buttons: list[tuple[str, str]] | None = None) -> bool:
+        """Send to every chat. Returns False when no chat got it (callers that must not lose a message, such as
+        the stop-loss notices, keep it and retry). Never raises."""
+        delivered = False
         for cid in self.chat_ids:
-            self.send_to(cid, text, buttons)
+            delivered = self.send_to(cid, text, buttons) or delivered
+        return delivered
 
     def send_document(self, path, caption: str = "") -> None:
         """Upload a file (backup fallback when Google Drive is not set up). Raises if every chat failed."""
@@ -88,8 +99,14 @@ class KVOffsetStore:
             s.commit()
 
 
+SEEN_MAX = 1000  # update ids remembered in memory (on top of the persisted offset)
+
+
 class TelegramPoller:
-    """Long-polls getUpdates and routes messages / button presses to a CommandService."""
+    """Long-polls getUpdates and routes messages / button presses to a CommandService.
+
+    Each update is handled at most once: an update_id below the persisted offset or among the last
+    SEEN_MAX handled ids is dropped (Telegram may deliver the same update again after a network error)."""
 
     def __init__(self, token: str, service, client: httpx.Client | None = None, poll_timeout: int = 25,
                  offset_store=None):
@@ -99,6 +116,14 @@ class TelegramPoller:
         self.offset = offset_store.load() if offset_store else 0
         self.poll_timeout = poll_timeout
         self._stop = threading.Event()
+        self._seen: deque[int] = deque()
+        self._seen_set: set[int] = set()
+
+    def _remember(self, update_id: int) -> None:
+        self._seen.append(update_id)
+        self._seen_set.add(update_id)
+        while len(self._seen) > SEEN_MAX:
+            self._seen_set.discard(self._seen.popleft())
 
     def poll_once(self) -> int:
         resp = self.notifier._call("getUpdates", {"offset": self.offset, "timeout": self.poll_timeout,
@@ -106,9 +131,18 @@ class TelegramPoller:
         updates = resp.get("result", []) if isinstance(resp, dict) else []
         now = datetime.now(timezone.utc)
         for u in updates:
-            self.offset = max(self.offset, u["update_id"] + 1)
+            uid = u.get("update_id") if isinstance(u, dict) else None
+            if not isinstance(uid, int) or isinstance(uid, bool):
+                log.warning("telegram update without a valid update_id dropped")
+                continue
+            duplicate = uid < self.offset or uid in self._seen_set
+            self.offset = max(self.offset, uid + 1)
             if self.offset_store:
                 self.offset_store.save(self.offset)
+            if duplicate:
+                log.info("telegram update %s already handled; dropped", uid)
+                continue
+            self._remember(uid)
             try:
                 if "message" in u:
                     m = u["message"]

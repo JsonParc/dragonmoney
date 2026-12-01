@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from stockbot.config import trading_halted
 from stockbot.data.news import map_tickers
 from stockbot.data.universe import sector_of
 from stockbot.market_calendar import KST, is_market_open
@@ -60,8 +61,8 @@ class NewsWatcher:
         d = self.d
         cfg = d.runtime()
         held = list(d.broker.positions())
-        ingest_news(d, now, held)
-        if not held:
+        ingest_news(d, now, held)  # no LLM: kept while halted so the record has no gap
+        if not held or trading_halted(cfg):  # /stop: no emergency debates (no LLM, no orders)
             return []
         clusters = d.verifier.recent(now, 48)
         as_of = now.astimezone(KST).date()
@@ -85,6 +86,8 @@ class NewsWatcher:
                 last = self._kv(f"last_emergency:{t}")
                 if last and now - datetime.fromisoformat(last) < EMERGENCY_COOLDOWN:
                     continue
+                if trading_halted(d.runtime()):  # /stop arrived during this poll: no further debate
+                    return debates
                 pf = portfolio_view(d, mkt)
                 try:
                     did, result, intents = run_debate(d, t, as_of, "emergency", pf, mkt, cfg, news_as_of=now)
@@ -96,6 +99,7 @@ class NewsWatcher:
                 self._set(f"emergency_done:{c.id}:{t}", True)
                 self._set(f"last_emergency:{t}", now.isoformat())
                 debates.append(did)
+                cfg = d.runtime()  # fresh: a /stop or pause during the debate applies to its orders
                 out = apply_risk(intents, pf, mkt, cfg.budget_usd, cfg.risk, cfg.mode,
                                  circuit_breaker_tripped(pf, cfg.risk), cfg.active_rules())
                 sells = [i for i in out.accepted if i.side == "sell"]

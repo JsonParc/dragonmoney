@@ -35,7 +35,8 @@ def _is_safe_change(body: dict, cur: RuntimeConfig) -> bool:
             continue
         if k == "mode" and isinstance(v, dict):
             for mk, mv in v.items():
-                if (mk == "paused" and mv is True) or mk == "pause_reason" or (mk == "automation" and mv == "semi"):
+                if ((mk in ("paused", "halted") and mv is True) or mk in ("pause_reason", "halt_reason")
+                        or (mk == "automation" and mv == "semi")):
                     continue
                 if cur_d["mode"].get(mk) != mv:
                     return False
@@ -142,17 +143,52 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
             if not ok:
                 raise HTTPException(409, msg)
             cur = deps.runtime()
-        resuming = cur.mode.paused and mode.get("paused") is False
+        # resuming (PIN checked above) = Telegram /resume: clears the pause AND the /stop halt
+        resuming = ((cur.mode.paused or cur.mode.halted)
+                    and (mode.get("paused") is False or mode.get("halted") is False))
         merged = _deep_merge(cur.model_dump(mode="json"), body)
         if merged.get("mode", {}).get("paused") is False:
             merged["mode"]["pause_reason"] = None
+        mm = merged.get("mode", {})
+        if mm.get("halted") is False:
+            mm["halt_reason"] = None
+        elif mm.get("halted") is True and not cur.mode.halted:  # same as Telegram /stop (set_halted)
+            mm["halt_reason"] = mm.get("halt_reason") or "웹에서 긴급 정지"
+            if not mm.get("paused"):
+                mm["paused"], mm["pause_reason"] = True, mm["halt_reason"]
         try:
             new = RuntimeConfig.model_validate(merged)
         except Exception as e:
             raise HTTPException(422, f"잘못된 설정값: {e}")
         deps.save_runtime(new)
-        if resuming:  # same as Telegram /resume: acknowledge the live account's foreign items
+        if resuming:  # same as Telegram /resume: also acknowledges the live account's foreign items
             resume_trading(deps)
         return {"ok": True, "runtime": deps.runtime().model_dump(mode="json")}
+
+    @r.post("/orders/{order_id}/resolve", dependencies=[need])
+    async def resolve(order_id: int, request: Request):
+        """Same as Telegram /resolve (login + PIN). Only the bot's record changes; nothing is sent to KIS."""
+        from stockbot.broker.ops import resolve_order
+
+        body: dict[str, Any] = await request.json()
+        res = pin_guard(deps).check(settings, body.get("pin"), now_fn())
+        if res == "locked":
+            raise HTTPException(429, "PIN을 여러 번 틀려 5분간 잠겼습니다.")
+        if res != "ok":
+            raise HTTPException(403, "주문 정리에는 PIN이 필요합니다.")
+        qty, price = body.get("qty"), body.get("price")
+        if price is not None and not isinstance(price, bool):
+            try:
+                price = float(price)
+            except (TypeError, ValueError):
+                raise HTTPException(422, "가격이 숫자가 아닙니다.")
+        ok, msg = resolve_order(deps, order_id, str(body.get("action") or ""), now_fn(), qty=qty, price=price)
+        if not ok:
+            raise HTTPException(409, msg)
+        try:
+            deps.notifier.send(msg + " (웹)")
+        except Exception:  # the change is already saved
+            pass
+        return {"ok": True, "message": msg}
 
     return r

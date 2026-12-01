@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import select
 
+from stockbot.config import trading_halted
 from stockbot.market_calendar import KST, is_market_open, is_trading_day, trading_session
 from stockbot.models import DebateRow, OrderRow
 from stockbot.pipeline.context import PriceMarket, next_open_after, portfolio_view
@@ -18,8 +19,12 @@ LIQ_TTL = timedelta(seconds=120)
 
 HELP = """명령어
 /status 상태  /report 오늘 보고서  /positions 보유  /pending 승인 대기
-/auto on|off 자동 모드 (on은 PIN)  /pause 일시정지  /stop 긴급 정지  /resume 재개 (PIN)
+/auto on|off 자동 모드 (on은 PIN)  /pause 신규 매수만 일시정지  /resume 재개 (PIN)
+/stop 긴급 정지 (토론·AI·매수·일반 매도 멈춤, 강제 손절은 계속)
 /mode paper|real 브로커 전환 (PIN)  /budget 금액 투입금 한도 (PIN)  /liquidate 전량 매도 (PIN)
+/kischeck KIS 연결 점검  /orders 처리 안 된 KIS 주문
+/resolve 번호 cancelled | filled 수량 가격  앱에서 확인한 주문 정리 (PIN)
+/resetloss 실전 하루 손실 기준 초기화 (PIN)
 /cost 이번 달 AI 비용  /perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
 /backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)"""
 
@@ -30,12 +35,16 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("positions", "보유 종목"),
     ("pending", "승인 대기 주문"),
     ("auto", "자동 모드 on/off (on은 PIN)"),
-    ("pause", "신규 매수 일시정지"),
-    ("stop", "긴급 정지"),
+    ("pause", "신규 매수만 일시정지"),
+    ("stop", "긴급 정지 (손절만 계속)"),
     ("resume", "재개 (PIN)"),
     ("budget", "투입금 한도 변경 (PIN)"),
     ("mode", "모의/실전 전환 (PIN)"),
     ("liquidate", "전량 매도 (PIN)"),
+    ("kischeck", "KIS 연결 점검"),
+    ("orders", "처리 안 된 KIS 주문"),
+    ("resolve", "앱에서 확인한 주문 정리 (PIN)"),
+    ("resetloss", "실전 하루 손실 기준 초기화 (PIN)"),
     ("cost", "이번 달 AI 비용"),
     ("perf", "수익률 요약"),
     ("backup", "지금 백업"),
@@ -113,6 +122,21 @@ def set_automation(deps, value: str) -> None:
 def set_paused(deps, paused: bool, reason: str | None = None) -> None:
     cfg = deps.runtime()
     cfg.mode.paused, cfg.mode.pause_reason = paused, (reason if paused else None)
+    deps.save_runtime(cfg)
+
+
+STOP_REPLY = ("⛔ 긴급 정지: 토론·AI 호출·매수·일반 매도를 멈췄습니다. 강제 손절은 계속 동작합니다. "
+              "재개: /resume (PIN)  ·  전량 매도: /liquidate (PIN)")
+
+
+def set_halted(deps, reason: str = "사용자 긴급 정지") -> None:
+    """/stop (no PIN, it only reduces activity): the persisted emergency halt. Also pauses buys (an existing
+    pause reason is kept), so every buy check that knows only 'paused' refuses too. Cleared only by
+    resume_trading (/resume, PIN)."""
+    cfg = deps.runtime()
+    cfg.mode.halted, cfg.mode.halt_reason = True, reason
+    if not cfg.mode.paused:
+        cfg.mode.paused, cfg.mode.pause_reason = True, reason
     deps.save_runtime(cfg)
 
 
@@ -203,11 +227,14 @@ def _live_left_behind(deps) -> str:
 
 
 def resume_trading(deps) -> list[str]:
-    """/resume (PIN) from Telegram or the web: unpause and acknowledge the foreign live holdings/orders
-    found by the latest sync (at their current quantities). Returns what was acknowledged."""
+    """/resume (PIN) from Telegram or the web: clear the pause AND the /stop halt, and acknowledge the foreign
+    live holdings/orders found by the latest sync (at their current quantities). Returns what was acknowledged."""
     from stockbot.broker.switching import acknowledge_unknown
 
-    set_paused(deps, False)
+    cfg = deps.runtime()
+    cfg.mode.paused, cfg.mode.pause_reason = False, None
+    cfg.mode.halted, cfg.mode.halt_reason = False, None
+    deps.save_runtime(cfg)
     return acknowledge_unknown(deps)
 
 
@@ -239,12 +266,22 @@ def liquidate(deps, now: datetime) -> str:
     return f"장이 닫혀 있어 다음 장 시작 때 {len(intents)}종목 전량 매도합니다."
 
 
+def _stop_state(m) -> str:
+    if trading_halted(m):
+        return (f" · ⛔ 긴급 정지 ({m.halt_reason or '사용자'}) — 토론·AI·매수·일반 매도 멈춤, 강제 손절만 동작")
+    if m.paused:
+        return f" · ⏸ 매수 일시정지 ({m.pause_reason or '사용자'}) — 매도·토론은 계속"
+    return ""
+
+
 def status_text(deps, now: datetime) -> str:
+    from stockbot.broker.ops import kis_status_lines
+
     cfg = deps.runtime()
     pf = portfolio_view(deps, PriceMarket(deps.prices, last_session(now)))
     m = cfg.mode
     lines = [f"모드: {'실전' if m.broker == 'real' else '모의'} · {'자동' if m.automation == 'auto' else '반자동'}"
-             + (f" · ⛔ 정지 ({m.pause_reason})" if m.paused else ""),
+             + _stop_state(m),
              f"총자산 ${pf.equity:,.2f} (현금 ${pf.cash:,.2f}, 보유 {len(pf.positions)}종목)",
              f"투입금 한도 ${cfg.budget_usd:,.0f}",
              "허용 상품: " + (", ".join(n for n, on in (("ETF", cfg.active_rules().allow_etf),
@@ -255,6 +292,7 @@ def status_text(deps, now: datetime) -> str:
              f"AI 비용 ${deps.budget.month_spend(now):.2f} / ${cfg.cost.monthly_cap_usd:.0f}"]
     failing = deps.health.failing()
     lines.append("상태: " + ("정상" if not failing else "장애 — " + ", ".join(failing)))
+    lines += kis_status_lines(deps, now)
     return "\n".join(lines)
 
 
@@ -337,10 +375,31 @@ class CommandService:
             return Reply("사용법: /auto on 또는 /auto off")
         if cmd == "/pause":
             set_paused(self.d, True, "사용자 일시정지")
-            return Reply("신규 매수를 일시정지했습니다. 손절·방어 매도는 계속 동작합니다.")
+            return Reply("⏸ 신규 매수를 일시정지했습니다. 매도(손절·토론 결정)와 토론은 계속됩니다. "
+                         "전부 멈추려면 /stop, 재개는 /resume (PIN)")
         if cmd == "/stop":
-            set_paused(self.d, True, "사용자 긴급 정지")
-            return Reply("⛔ 긴급 정지: 신규 주문을 모두 멈췄습니다. 보유 종목은 그대로입니다. 전량 매도는 /liquidate")
+            set_halted(self.d, "사용자 긴급 정지")
+            return Reply(STOP_REPLY)
+        if cmd == "/kischeck":  # read-only (no order): no PIN, like /status
+            from stockbot.broker.ops import kischeck_text
+
+            return Reply(kischeck_text(self.d, now))
+        if cmd == "/orders":
+            from stockbot.broker.ops import unresolved_orders_text
+
+            return Reply(unresolved_orders_text(self.d, now))
+        if cmd == "/resolve":
+            from stockbot.broker.ops import RESOLVE_USAGE, check_resolvable, parse_resolve_args
+
+            parsed = parse_resolve_args(arg)
+            if parsed is None:
+                return Reply(RESOLVE_USAGE)
+            problem = check_resolvable(self.d, parsed[0])
+            if problem:
+                return Reply(problem)
+            return self._ask_pin(chat_id, "resolve", arg, now)
+        if cmd == "/resetloss":
+            return self._ask_pin(chat_id, "resetloss", "", now)
         if cmd == "/resume":
             return self._ask_pin(chat_id, "resume", "", now)
         if cmd == "/mode" and arg in ("paper", "real"):
@@ -408,6 +467,18 @@ class CommandService:
         if action == "liquidate":
             self._liq_ok[chat_id] = now
             return Reply("정말 전량 매도할까요?", buttons=[("예", "liquidate:yes"), ("아니오", "liquidate:no")])
+        if action == "resolve":  # only the bot's records change: nothing is sent to KIS
+            from stockbot.broker.ops import RESOLVE_USAGE, parse_resolve_args, resolve_order
+
+            parsed = parse_resolve_args(arg)
+            if parsed is None:
+                return Reply(RESOLVE_USAGE)
+            oid, act, qty, price = parsed
+            return Reply(resolve_order(self.d, oid, act, now, qty=qty, price=price)[1])
+        if action == "resetloss":
+            from stockbot.broker.ops import reset_loss
+
+            return Reply(reset_loss(self.d, now))
         return Reply("알 수 없는 요청입니다.")
 
     def _pending(self, now: datetime) -> Reply:
@@ -423,6 +494,8 @@ class CommandService:
     def _ask(self, question: str, now: datetime) -> Reply:
         from stockbot.report.qa import answer_question, build_qa_context
 
+        if trading_halted(self.d.runtime()):  # /stop: no LLM calls at all
+            return Reply("⛔ 긴급 정지 중이라 AI 질문에 답하지 않습니다. 재개: /resume (PIN)")
         try:
             ctx = build_qa_context(self.d, last_session(now), now)
         except Exception:

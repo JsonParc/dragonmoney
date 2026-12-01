@@ -44,3 +44,7 @@ class RateLimited(LLMError):
 
 class AllProvidersFailed(LLMError):
     pass
+
+
+class LLMHalted(LLMError):
+    """The /stop emergency halt is in force: no LLM call is made."""

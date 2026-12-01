@@ -5,16 +5,17 @@ import threading
 from datetime import datetime, timedelta
 
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from stockbot.broker.base import Broker, OrderResult
-from stockbot.config import ModeState
+from stockbot.config import ModeState, trading_halted
 from stockbot.execution.approvals import ApprovalQueue
 from stockbot.execution.routing import route
 from stockbot.models import OrderRow
 from stockbot.notify import Notifier
 from stockbot.orders_store import intent_from_row, naive_utc, row_from_intent
-from stockbot.risk.rules import OrderIntent
+from stockbot.risk.rules import OrderIntent, allowed_while_halted
+from stockbot.settings_store import load_runtime
 
 KIND_KO = {"new_buy": "신규 매수", "add": "추가 매수", "rebuy": "되사기", "switch_buy": "교체 매수",
            "sell": "매도", "trim": "일부 매도", "stop_loss": "손절", "switch_sell": "교체 매도"}
@@ -65,11 +66,12 @@ class Executor:
                 buttons=[("승인", f"approve:{aid}"), ("거절", f"reject:{aid}"), ("자세히", f"detail:{order_id}")])
         return rep
 
-    def execute_ready(self, now: datetime, allow_buys: bool = True) -> list[OrderResult]:
+    def execute_ready(self, now: datetime, allow_buys: bool = True, halted: bool = False) -> list[OrderResult]:
+        """halted (/stop): only forced stop-loss and /liquidate sells run; every other staged order is cancelled."""
         with self._lock:
-            return self._execute_ready(now, allow_buys)
+            return self._execute_ready(now, allow_buys, halted)
 
-    def _execute_ready(self, now: datetime, allow_buys: bool) -> list[OrderResult]:
+    def _execute_ready(self, now: datetime, allow_buys: bool, halted: bool = False) -> list[OrderResult]:
         self.approvals.expire(now)
         status = self.approvals.status_by_order()
         with self._sf() as s:
@@ -77,7 +79,12 @@ class Executor:
             ready, dead = [], []
             for r in rows:
                 if r.stage_expires_at is not None and naive_utc(now) > r.stage_expires_at:
-                    r.status, r.message = "expired", "실행 시간을 놓쳐 만료"
+                    # keep why it was held back (e.g. a live order waiting for the account sync)
+                    why = f" — 마지막 보류 사유: {r.message}" if r.guard_code and r.message else ""
+                    r.status, r.message = "expired", "실행 시간을 놓쳐 만료" + why
+                elif halted and not allowed_while_halted(r):
+                    r.status, r.message = "cancelled", ("긴급 정지 중이라 매수 취소" if r.side == "buy"
+                                                        else "긴급 정지 중이라 매도 취소 (강제 손절만 실행)")
                 elif r.side == "buy" and not allow_buys:
                     r.status, r.message = "cancelled", "정지 중이라 매수 취소"
                 elif not r.needs_approval or status.get(r.id) == "approved":
@@ -88,7 +95,7 @@ class Executor:
                 r.status, r.message = "expired" if status.get(r.id) == "expired" else "rejected", "미승인"
             s.commit()
             intents = [intent_from_row(r) for r in sorted(ready, key=lambda r: (r.side != "sell", r.id))]
-        return [self.broker.place(i, now) for i in intents]
+        return self._send_each(intents, now)
 
     def execute_now(self, intents: list[OrderIntent], now: datetime) -> list[OrderResult]:
         with self._lock:
@@ -101,4 +108,36 @@ class Executor:
             rows = s.execute(select(OrderRow).where(OrderRow.status == "staged",
                                                     OrderRow.idempotency_key.in_(keys))).scalars().all()
             ordered = [intent_from_row(r) for r in sorted(rows, key=lambda r: (r.side != "sell", r.id))]
-        return [self.broker.place(i, now) for i in ordered]
+        return self._send_each(ordered, now)
+
+    # ------------------------------------------------------------ /stop, re-checked for every order
+    def _halted_now(self) -> bool:
+        """The persisted /stop flag, read fresh (a /stop may arrive while a batch is being sent).
+        Unreadable counts as halted (fail closed)."""
+        try:
+            with self._sf() as s:
+                return trading_halted(load_runtime(s))
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _send_each(self, intents: list[OrderIntent], now: datetime) -> list[OrderResult]:
+        out = []
+        for i in intents:
+            if not allowed_while_halted(i) and self._halted_now():
+                out.append(self._hold_for_halt(i))
+                continue
+            out.append(self.broker.place(i, now))
+        return out
+
+    def _hold_for_halt(self, intent: OrderIntent) -> OrderResult:
+        """Never sent: the staged row is cancelled (compare-and-set; a row that already moved on is left alone)."""
+        msg = "긴급 정지 중이라 매수 취소" if intent.side == "buy" else "긴급 정지 중이라 매도 취소 (강제 손절만 실행)"
+        with self._sf() as s:
+            s.execute(update(OrderRow).where(OrderRow.idempotency_key == intent.idempotency_key,
+                                             OrderRow.status == "staged")
+                      .values(status="cancelled", message=msg, guard_code="HALTED"))
+            s.commit()
+            row = s.execute(select(OrderRow).where(OrderRow.idempotency_key == intent.idempotency_key)).scalar_one()
+            status = row.status if row.status in ("filled", "open", "rejected", "expired", "cancelled") else "deferred"
+            return OrderResult(status=status, fill_price=row.fill_price, fill_qty=row.fill_qty or 0, order_id=row.id,
+                               ticker=row.ticker, side=row.side, message=row.message or "", guard=row.guard_code)

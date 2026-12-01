@@ -5,11 +5,13 @@ from datetime import date, datetime, timedelta
 
 from pydantic import BaseModel
 
+from stockbot.config import trading_halted
 from stockbot.data.prices import MACRO_TICKERS, SECTOR_ETFS
 from stockbot.debate.engine import save_result
 from stockbot.market_calendar import next_trading_day, trading_session
 from stockbot.pipeline.context import PriceMarket, build_context, portfolio_view, relevant_clusters
 from stockbot.pipeline.news_watch import ingest_news
+from stockbot.pipeline.stop_alerts import notify_stop_loss_decided, notify_stop_loss_updates
 from stockbot.risk.guards import check_churn, check_consecutive_losses, check_daily_limits
 from stockbot.risk.rules import apply_risk, circuit_breaker_tripped, decision_to_intents, forced_stop_losses
 from stockbot.settings_store import get_kv, set_kv
@@ -201,15 +203,23 @@ class DailyCycle:
         mkt = PriceMarket(d.prices, session_date)
         pf = portfolio_view(d, mkt)
 
-        intents = forced_stop_losses(pf, cfg.risk, session_date)
+        intents = forced_stop_losses(pf, cfg.risk, session_date)  # runs even while halted (user decision)
+        halted = trading_halted(cfg)
+        if halted:  # /stop: no screening, no debates, no referee (no LLM call at all)
+            rep.notes.append("긴급 정지 중: 토론·AI 호출 생략 (강제 손절만 처리)")
         severity = {}
         for t in pf.positions:
             cl = [c for c in relevant_clusters(d, t, sector_of(t), now) if c.verification == "confirmed"]
             severity[t] = max((c.severity for c in cl), default=0)
         stopped = {i.ticker for i in intents}
-        for cand in screen(session_date, d.universe, pf.positions, d.prices, severity, cfg.budget_usd, cfg):
+        candidates = [] if halted else screen(session_date, d.universe, pf.positions, d.prices, severity,
+                                              cfg.budget_usd, cfg)
+        for cand in candidates:
             if cand.ticker in stopped:
                 continue
+            if trading_halted(d.runtime()):  # /stop arrived during this run: start no further debate
+                rep.notes.append("긴급 정지: 남은 토론 생략")
+                break
             try:
                 did, _, ints = run_debate(d, cand.ticker, session_date, "regular", pf, mkt, cfg)
                 d.health.record("debate", True, cand.ticker, now)
@@ -238,6 +248,8 @@ class DailyCycle:
         expires = trading_session(next_trading_day(session_date)).open_kst
         staged = d.executor.stage(out.accepted, cfg.mode, cfg.rebuy_auto, expires)
         rep.staged = staged.staged_ids
+        notify_stop_loss_decided(d, staged.staged_ids, pf, cfg)
+        notify_stop_loss_updates(d, now)  # live orders finalised at the top of this run
         self._snapshot(session_date, pf)
         self._mark("post_close", session_date)
         self._budget_alert(now)
@@ -262,6 +274,7 @@ class DailyCycle:
             live.sync(now)
         else:
             self._reconcile_live(now)
+        notify_stop_loss_updates(self.d, now)  # the sync may have recorded stop-loss fills
         return NewsWatcher(self.d).poll(now)
 
     def at_open(self, session_date: date, now: datetime, final: bool = False):
@@ -271,8 +284,9 @@ class DailyCycle:
             live.ensure_synced(now)
         cfg = d.runtime()
         pf = portfolio_view(d, PriceMarket(d.prices, session_date))
-        allow = not cfg.mode.paused and not circuit_breaker_tripped(pf, cfg.risk)
-        results = d.executor.execute_ready(now, allow_buys=allow)
+        halted = trading_halted(cfg)
+        allow = not cfg.mode.paused and not halted and not circuit_breaker_tripped(pf, cfg.risk)
+        results = d.executor.execute_ready(now, allow_buys=allow, halted=halted)
         results += d.broker.process_open_orders(now, allow_buys=allow)
         if live is None:
             results += self._reconcile_live(now)
@@ -293,4 +307,5 @@ class DailyCycle:
         rejected = [r for r in results if r.status == "rejected"]
         if rejected:
             self.d.notifier.send("⚠️ 주문 거절\n" + "\n".join(f"- {r.ticker}: {r.message}" for r in rejected))
+        notify_stop_loss_updates(self.d, now)
         return results

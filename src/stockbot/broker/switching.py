@@ -35,12 +35,13 @@ from stockbot.broker.kis import UNRESOLVED, KisBroker, _guard_for, odno_of, odt_
 from stockbot.broker.kis_client import KisError
 from stockbot.broker.kis_symbols import kis_symbol
 from stockbot.broker.live_gate import LIVE_ENV, LOSS_REASON, LiveGate, daily_loss_guard, loss_session_date
+from stockbot.config import trading_halted
 from stockbot.models import OrderRow
 from stockbot.orders_store import aware_utc, row_from_intent
 from stockbot.risk.guards import FillRecord
 from stockbot.risk.hard_limits import HardLimits, check_hard_limits, today_buy_usd, usd
 from stockbot.risk.portfolio import PositionView
-from stockbot.risk.rules import OrderIntent
+from stockbot.risk.rules import OrderIntent, allowed_while_halted
 from stockbot.secrets_filter import redact
 from stockbot.settings_store import get_kv, save_runtime, set_kv
 
@@ -63,6 +64,8 @@ UNSYNCED_REASON = "계좌 동기화 전"  # LiveGate's wording
 RESYNC_REASON = "계좌 동기화 전 (실전 재전환 후 아직 동기화 안 됨)"
 TRANSIENT_REASONS = {UNSYNCED_REASON, RESYNC_REASON, LEASE_REASON, NO_LEASE_REASON}
 STALE_ROW_REASON = "실전 전환 전에 만든 주문"
+HALT_GUARD = "HALTED"
+HALT_REASON = "긴급 정지 중 (/stop): 강제 손절·전량 매도만 실행"
 # live buy orders whose unfilled part may still take KIS cash
 CASH_HOLDING_STATUSES = ("sending", "open", "cancelling", "unknown")
 # results/exceptions that count as a KIS API error; the first two pause at once (spec 5.7)
@@ -234,7 +237,49 @@ class SwitchingBroker:
         return out
 
     # ------------------------------------------------------------ place
+    def _halt_problem(self, intent: OrderIntent) -> str | None:
+        """/stop, read fresh for this order: only forced stop-loss and /liquidate sells may go out.
+        An unreadable runtime counts as halted for every other order (fail closed)."""
+        if allowed_while_halted(intent):
+            return None
+        try:
+            halted = trading_halted(self._runtime())
+        except Exception:  # noqa: BLE001
+            halted = True
+        return HALT_REASON if halted else None
+
+    def _halt_refuse(self, intent: OrderIntent, reason: str) -> OrderResult:
+        """Hold an order during the halt: never sent. A staged row is cancelled (compare-and-set), a new intent
+        gets a cancelled row; a row that already went further keeps its state."""
+        try:
+            name = self.name
+        except Exception:  # noqa: BLE001 - runtime unreadable: the row still records the refusal
+            name = ""
+        with self._sf() as s:
+            row = s.execute(select(OrderRow).where(
+                OrderRow.idempotency_key == intent.idempotency_key)).scalar_one_or_none()
+            if row is None:
+                row = row_from_intent(intent, "cancelled", False, name)
+                row.message, row.guard_code = reason, HALT_GUARD
+                s.add(row)
+                try:
+                    s.commit()
+                except IntegrityError:
+                    s.rollback()
+                    row = s.execute(select(OrderRow).where(
+                        OrderRow.idempotency_key == intent.idempotency_key)).scalar_one()
+            else:
+                s.execute(update(OrderRow).where(OrderRow.id == row.id, OrderRow.status == "staged")
+                          .values(status="cancelled", message=reason, guard_code=HALT_GUARD))
+                s.commit()
+                s.refresh(row)
+            log.warning(redact(f"order #{row.id} {intent.ticker} {intent.side} held: {reason}"))
+            return KisBroker._result(row)
+
     def place(self, intent: OrderIntent, now: datetime) -> OrderResult:
+        halt = self._halt_problem(intent)
+        if halt:
+            return self._halt_refuse(intent, halt)
         if not self.is_real():
             return self.paper.place(intent, now)
         if self.live is None:
@@ -291,6 +336,9 @@ class SwitchingBroker:
         live = self.live
 
         def check(intent: OrderIntent, price: float):
+            halt = self._halt_problem(intent)  # a /stop that arrived while this order was being prepared
+            if halt:
+                return HALT_GUARD, halt
             reasons = self.gate.reasons(now, side=intent.side)
             if reasons:
                 return LIVE_LOCKED, ", ".join(reasons)
@@ -399,8 +447,7 @@ class SwitchingBroker:
 
     def _send(self, text: str) -> bool:
         try:
-            self.notifier.send(redact(text))
-            return True
+            return self.notifier.send(redact(text)) is not False  # False = not delivered (TelegramNotifier)
         except Exception as e:
             log.warning(redact(f"live alert failed: {type(e).__name__}"))
             return False

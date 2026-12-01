@@ -81,21 +81,32 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
 
 def build_live_broker(settings: Settings, session_factory, notifier):
     """KisBroker on the LIVE server, only when all three live env values exist (else None)."""
+    return _build_kis("live", settings.kis_live_app_key, settings.kis_live_app_secret, settings.kis_live_account,
+                      session_factory, notifier)
+
+
+def build_mock_broker(settings: Settings, session_factory, notifier):
+    """KisBroker on the MOCK (virtual trading) server from STOCKBOT_KIS_MOCK_*, or None. Used only by the
+    --kis-check / --kis-roundtrip command line tools; the bot itself trades paper or live."""
+    return _build_kis("mock", settings.kis_mock_app_key, settings.kis_mock_app_secret, settings.kis_mock_account,
+                      session_factory, notifier)
+
+
+def _build_kis(env: str, key, secret, account, session_factory, notifier):
     import logging
 
     from stockbot.broker.kis import KisBroker
     from stockbot.broker.kis_client import KisClient
     from stockbot.secrets_filter import redact
 
-    key, secret, account = settings.kis_live_app_key, settings.kis_live_app_secret, settings.kis_live_account
     if not (key and secret and account):
         return None
     try:
-        client = KisClient("live", key, secret, account)
-    except ValueError as e:  # e.g. a malformed account number: no live broker, real mode stays refused
-        logging.getLogger(__name__).error(redact(f"KIS live client not created: {e}"))
+        client = KisClient(env, key, secret, account)
+    except ValueError as e:  # e.g. a malformed account number: no broker (real mode stays refused)
+        logging.getLogger(__name__).error(redact(f"KIS {env} client not created: {e}"))
         return None
-    return KisBroker(client, session_factory, notifier, "kis_live")
+    return KisBroker(client, session_factory, notifier, f"kis_{env}")
 
 
 def build_backup(deps, settings: Settings):

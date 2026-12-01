@@ -12,6 +12,7 @@ from typing import Callable, Literal
 
 from stockbot.broker.kis import _session_for
 from stockbot.broker.kis_client import KisSchemaError
+from stockbot.config import trading_halted
 from stockbot.market_calendar import next_trading_day
 from stockbot.risk.hard_limits import SESSION_MARGIN, HardLimits, usd
 from stockbot.secrets_filter import redact
@@ -56,8 +57,9 @@ class LiveGate:
     def reasons(self, now: datetime | None = None, side: Literal["buy", "sell"] = "buy") -> list[str]:
         """Every unmet condition, in a fixed order. Empty list = this real order is allowed.
 
-        A pause blocks buys only: stop-loss and other sells continue while paused (spec 5.7). Every
-        other condition applies to both sides. An unknown side is treated as a buy (and reported)."""
+        A pause (and the /stop halt) blocks buys only here: sells continue while paused (spec 5.7); while
+        halted the executor and the pipeline let only forced stop-loss and /liquidate sells reach the broker.
+        Every other condition applies to both sides. An unknown side is treated as a buy (and reported)."""
         now = _aware(now if now is not None else self._clock())
         out: list[str] = []
         if side not in ("buy", "sell"):
@@ -77,6 +79,8 @@ class LiveGate:
             out.append(check)
         if not self._synced:
             out.append("계좌 동기화 전")
+        if side != "sell" and mode is not None and trading_halted(mode):
+            out.append("긴급 정지 중 (/stop, 재개는 /resume)")
         if side != "sell" and mode is not None and mode.paused is not False:
             out.append(f"일시정지 중 ({mode.pause_reason})" if mode.pause_reason else "일시정지 중")
         missing = HardLimits.from_settings(self.settings).missing()
@@ -147,7 +151,8 @@ def _record_date(rec) -> str | None:
 def _send_once(deps, text: str, key: str, session_date: str) -> None:
     """Send and remember (KV) for this session; a failed send is retried on the next call."""
     try:
-        deps.notifier.send(text)
+        if deps.notifier.send(text) is False:  # not delivered (TelegramNotifier): retried on the next call
+            return
     except Exception as e:  # the pause already holds
         log.warning(redact(f"daily loss alert failed: {type(e).__name__}: {e}"))
         return

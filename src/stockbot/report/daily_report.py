@@ -166,8 +166,11 @@ def write_narrative(router, data: ReportData, now: datetime) -> dict[str, str] |
 
 
 def send_daily_report(deps, session_date: date, now: datetime) -> None:
+    from stockbot.config import trading_halted
+
     data = collect_report_data(deps, session_date, now)
-    text = render_report(data, write_narrative(deps.router, data, now))
+    halted = trading_halted(deps.runtime())  # /stop: the report still goes out, without the AI narrative
+    text = render_report(data, None if halted else write_narrative(deps.router, data, now))
     for part in split_message(text):
         deps.notifier.send(part)
     for p in data.proposals:

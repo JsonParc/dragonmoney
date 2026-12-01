@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from stockbot.config import ModeState, RiskConfig, TradingRules
+from stockbot.config import ModeState, RiskConfig, TradingRules, trading_halted
 from stockbot.debate.engine import DebateResult
 from stockbot.debate.schema import Action
 from stockbot.data.universe import etf_info
@@ -19,6 +19,14 @@ OrderKind = Literal["new_buy", "add", "rebuy", "trim", "sell", "stop_loss", "swi
 BUY_KINDS = {"new_buy", "add", "rebuy", "switch_buy"}
 REBUY_EXPIRY_DAYS = 20
 DEFAULT_BUY_PCT = 0.10
+LIQUIDATE_KEY_PREFIX = "liquidate:"  # /liquidate (PIN + confirm): an explicit user action
+
+
+def allowed_while_halted(order) -> bool:
+    """During the /stop emergency halt only forced stop-loss sells and the user's own /liquidate sells run.
+    `order` is an OrderIntent or an OrderRow."""
+    return order.side == "sell" and (order.kind == "stop_loss"
+                                     or (order.idempotency_key or "").startswith(LIQUIDATE_KEY_PREFIX))
 
 
 class OrderIntent(BaseModel):
@@ -108,10 +116,14 @@ def apply_risk(intents: list[OrderIntent], pf: PortfolioView, mkt: MarketView, b
     cash = pf.cash
     held = {t: p.qty for t, p in pf.positions.items()}
     invested = pf.invested
+    halted = trading_halted(mode)
     sells = [i for i in intents if i.side == "sell"]
     buys = [i for i in intents if i.side == "buy"]
 
     for i in sells:
+        if halted and not allowed_while_halted(i):
+            out.rejected.append((i, "긴급 정지 중 (일반 매도 중단, 강제 손절만 실행)"))
+            continue
         have = held.get(i.ticker, 0)
         if have <= 0:
             out.rejected.append((i, "보유 수량 없음"))
@@ -130,6 +142,9 @@ def apply_risk(intents: list[OrderIntent], pf: PortfolioView, mkt: MarketView, b
         held[p.ticker] = held.get(p.ticker, 0) + p.qty
 
     for i in buys:
+        if halted:
+            out.rejected.append((i, f"긴급 정지 중: {getattr(mode, 'halt_reason', None) or '사용자 정지'}"))
+            continue
         if mode.paused:
             out.rejected.append((i, f"일시정지 중: {mode.pause_reason or '사용자 정지'}"))
             continue

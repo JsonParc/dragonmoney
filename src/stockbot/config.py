@@ -10,7 +10,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="STOCKBOT_", env_file=".env", extra="ignore")
+    # an empty value (KEY= in .env, or a blank Render variable) counts as not set: optional values fall back to
+    # their default (live switch off, hard limits missing -> live gate closed) instead of failing to parse
+    model_config = SettingsConfigDict(env_prefix="STOCKBOT_", env_file=".env", extra="ignore", env_ignore_empty=True)
 
     db_url: str = "sqlite:///data/stockbot.db"
     data_dir: Path = Path("data")
@@ -103,8 +105,19 @@ class CostConfig(BaseModel):
 class ModeState(BaseModel):
     broker: Literal["paper", "real"] = "paper"
     automation: Literal["semi", "auto"] = "semi"
-    paused: bool = False
+    paused: bool = False            # /pause: new buys only
     pause_reason: str | None = None
+    # /stop emergency halt: no debates, no LLM calls, no buys, no ordinary sells. Forced stop-loss sells (and an
+    # explicit /liquidate) still run. Cleared only by /resume (PIN).
+    halted: bool = False
+    halt_reason: str | None = None
+
+
+def trading_halted(cfg) -> bool:
+    """True while the /stop emergency halt is in force. Takes a RuntimeConfig or a ModeState. Anything but an
+    explicit False counts as halted (fail closed). Every new LLM or order path must check this."""
+    mode = getattr(cfg, "mode", cfg)
+    return getattr(mode, "halted", False) is not False
 
 
 class TradingRules(BaseModel):
