@@ -25,7 +25,9 @@ HELP = """명령어
 /kischeck KIS 연결 점검  /orders 처리 안 된 KIS 주문
 /resolve 번호 cancelled | filled 수량 가격  앱에서 확인한 주문 정리 (PIN)
 /resetloss 실전 하루 손실 기준 초기화 (PIN)  /resetpeak 고점 대비 손실 기준 초기화 (PIN)
-/cost 이번 달 AI 비용  /perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
+/cost AI 비용 (원화 한도·잠금)  /costlock AI 비용 잠금  /costunlock manual|recovery (PIN)
+/costlimit daily|monthly|call|total 금액 (PIN)  /paidseat 좌석 on|off (PIN)  /freeverify gemini|groq 근거|off (PIN)
+/perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
 /backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)"""
 
 
@@ -46,7 +48,12 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("resolve", "앱에서 확인한 주문 정리 (PIN)"),
     ("resetloss", "실전 하루 손실 기준 초기화 (PIN)"),
     ("resetpeak", "고점 대비 손실 기준 초기화 (PIN)"),
-    ("cost", "이번 달 AI 비용"),
+    ("cost", "AI 비용 (원화 한도·잠금)"),
+    ("costlock", "AI 비용 잠금 (유료 AI·신규 매수 중지)"),
+    ("costunlock", "AI 비용 잠금 해제 (PIN)"),
+    ("costlimit", "AI 비용 한도 변경 (PIN)"),
+    ("paidseat", "좌석별 유료 AI 대체 허용 (PIN)"),
+    ("freeverify", "무료 AI 키 확인 등록 (PIN)"),
     ("perf", "수익률 요약"),
     ("backup", "지금 백업"),
     ("backupstatus", "백업 상태"),
@@ -289,6 +296,18 @@ def _stop_state(m) -> str:
     return ""
 
 
+def _cost_line(deps, now: datetime) -> str:
+    from stockbot.llm.budget import won
+    try:
+        b = deps.budget
+        cfg, sums, locks = b.config(), b.spend_krw(now), b.locks(now)
+    except Exception as e:  # noqa: BLE001 - /status never fails on the cost part
+        return f"AI 비용: 읽기 실패 ({type(e).__name__}) — 신규 매수·유료 AI 차단"
+    line = (f"AI 비용 오늘 {won(sums['day'])} / {won(cfg.daily_cap_krw)} · 이번 달 {won(sums['month'])} / "
+            f"{won(cfg.monthly_cap_krw)}")
+    return line + (" · 🔒 비용 잠금 (" + ", ".join(locks) + ") — /cost" if locks else "")
+
+
 def status_text(deps, now: datetime) -> str:
     from stockbot.broker.ops import kis_status_lines
 
@@ -304,7 +323,7 @@ def status_text(deps, now: datetime) -> str:
                                                     ("저거래량", cfg.active_rules().allow_low_volume)) if on)
                             or "개별 주식만"),
              f"승인 대기 {len(deps.approvals.pending(now))}건",
-             f"AI 비용 ${deps.budget.month_spend(now):.2f} / ${cfg.cost.monthly_cap_usd:.0f}"]
+             _cost_line(deps, now)]
     failing = deps.health.failing()
     lines.append("상태: " + ("정상" if not failing else "장애 — " + ", ".join(failing)))
     lines += kis_status_lines(deps, now)
@@ -383,9 +402,30 @@ class CommandService:
 
             return Reply(render_report(collect_report_data(self.d, last_session(now), now), None))
         if cmd == "/cost":
-            cfg = self.d.runtime()
-            return Reply(f"이번 달 AI 비용 ${self.d.budget.month_spend(now):.2f} / ${cfg.cost.monthly_cap_usd:.0f} "
-                         f"({self.d.budget.state(now)})")
+            from stockbot.llm.cost_ops import cost_text
+
+            return Reply(cost_text(self.d, now))
+        if cmd == "/costlock":  # no PIN: it only reduces spending
+            from stockbot.llm.cost_ops import cost_lock
+
+            return Reply(cost_lock(self.d, now))
+        if cmd == "/costunlock":
+            from stockbot.llm.cost_ops import UNLOCK_USAGE, parse_unlock
+
+            return self._ask_pin(chat_id, "costunlock", arg, now) if parse_unlock(arg) else Reply(UNLOCK_USAGE)
+        if cmd == "/costlimit":
+            from stockbot.llm.cost_ops import LIMIT_USAGE, parse_costlimit
+
+            return self._ask_pin(chat_id, "costlimit", arg, now) if parse_costlimit(arg) else Reply(LIMIT_USAGE)
+        if cmd == "/paidseat":
+            from stockbot.llm.cost_ops import PAID_USAGE, _seats, parse_paidseat
+
+            return (self._ask_pin(chat_id, "paidseat", arg, now) if parse_paidseat(arg)
+                    else Reply(PAID_USAGE + ", ".join(_seats())))
+        if cmd == "/freeverify":
+            from stockbot.llm.cost_ops import FREE_USAGE, parse_freeverify
+
+            return self._ask_pin(chat_id, "freeverify", arg, now) if parse_freeverify(arg) else Reply(FREE_USAGE)
         if cmd == "/auto":
             if arg == "off":
                 set_automation(self.d, "semi")
@@ -501,6 +541,16 @@ class CommandService:
             from stockbot.broker.ops import reset_loss
 
             return Reply(reset_loss(self.d, now))
+        if action in ("costunlock", "costlimit", "paidseat", "freeverify"):
+            from stockbot.llm import cost_ops as co
+
+            if action == "costunlock":
+                return Reply(co.cost_unlock(self.d, co.parse_unlock(arg), now))
+            if action == "costlimit":
+                return Reply(co.set_cost_limit(self.d, *co.parse_costlimit(arg)))
+            if action == "paidseat":
+                return Reply(co.set_paid_seat(self.d, *co.parse_paidseat(arg)))
+            return Reply(co.set_free_verified(self.d, *co.parse_freeverify(arg), now))
         if action == "resetpeak":
             from stockbot.broker.ops import reset_peak
 

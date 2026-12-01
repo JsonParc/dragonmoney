@@ -207,9 +207,14 @@ class DailyCycle:
                 set_kv(s, "budget_state", state)
                 s.commit()
         if state != prev and state in ("alert", "capped"):
-            spend, cap = self.d.budget.month_spend(now), self.d.budget.cfg.monthly_cap_usd
-            extra = " — 유료 모델 호출을 멈추고 무료 모델만 씁니다." if state == "capped" else ""
-            self.d.notifier.send(f"💸 이번 달 AI 비용 ${spend:.2f} / ${cap:.0f} ({spend / cap:.0%}){extra}")
+            from stockbot.llm.budget import won
+            b = self.d.budget
+            cfg, sums = b.config(), b.spend_krw(now)
+            extra = (" — 한도에 도달해 유료 AI 호출과 신규 매수를 막았습니다 (확인된 무료 호출·매도·손절은 계속). /cost"
+                     if state == "capped" else "")
+            self.d.notifier.send(f"💸 AI 비용: 오늘 {won(sums['day'])} / {won(cfg.daily_cap_krw)} · 이번 달 "
+                                 f"{won(sums['month'])} / {won(cfg.monthly_cap_krw)} · 누적 {won(sums['total'])} / "
+                                 f"{won(cfg.total_cap_krw)}{extra}")
 
     def _live(self):
         """The SwitchingBroker when the runtime mode is real, else None (paper: nothing changes)."""

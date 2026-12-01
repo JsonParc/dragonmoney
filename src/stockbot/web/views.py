@@ -16,6 +16,15 @@ def _finite(x: float) -> float | None:
     return x if math.isfinite(x) else None
 
 
+def _cost(deps, now: datetime) -> dict:
+    """KRW: the month against its cap (spend/cap kept for the dashboard), plus day, total and the active locks."""
+    b = deps.budget
+    cfg, sums = b.config(), b.spend_krw(now)
+    return {"spend": sums["month"], "cap": cfg.monthly_cap_krw, "unit": "KRW", "state": b.state(now),
+            "day": sums["day"], "day_cap": cfg.daily_cap_krw, "total": sums["total"], "total_cap": cfg.total_cap_krw,
+            "locks": sorted(b.locks(now))}
+
+
 def dashboard(deps, now: datetime) -> dict:
     cfg = deps.runtime()
     pf = portfolio_view(deps, PriceMarket(deps.prices, last_session(now)))
@@ -32,7 +41,7 @@ def dashboard(deps, now: datetime) -> dict:
         "mode": cfg.mode.model_dump(), "pending_count": len(deps.approvals.pending(now)),
         "health": {k: {**v, "at": v["at"].isoformat() if v.get("at") else None} for k, v in deps.health.status().items()},
         "failing": deps.health.failing(),
-        "cost": {"spend": deps.budget.month_spend(now), "cap": cfg.cost.monthly_cap_usd, "state": deps.budget.state(now)},
+        "cost": _cost(deps, now),
         "equity_curve": curve,
         "debate_value": deps.scoreboard.debate_value(),
     }

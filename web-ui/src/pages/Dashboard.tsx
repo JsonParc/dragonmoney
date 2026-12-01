@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Dashboard as Dash, DebateValue } from "../api";
-import { pct, usd } from "../components";
+import { pct, usd, won } from "../components";
 
 const cssVar = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
@@ -98,7 +98,7 @@ export default function Dashboard({ dash }: { dash: Dash | null; refresh: () => 
       <h2>봇 상태</h2>
       <div className="panel rows">
         <div className="row"><span>데이터·AI 연결</span><span className={dash.failing.length ? "down" : "up"}>{dash.failing.length ? `장애: ${dash.failing.join(", ")}` : "정상"}</span></div>
-        <div className="row"><span>이번 달 AI 비용</span><span className={`num ${costRatio >= 0.8 ? "down" : ""}`}>{usd(dash.cost.spend)} / {usd(dash.cost.cap)}</span></div>
+        <div className="row"><span>이번 달 AI 비용</span><span className={`num ${costRatio >= 0.8 ? "down" : ""}`}>{won(dash.cost.spend)} / {won(dash.cost.cap)}{dash.cost.locks && dash.cost.locks.length ? " · 비용 잠금" : ""}</span></div>
         <div className="row"><span>고점 대비</span><span className="num">{dash.peak_equity == null || dash.drawdown_equity === null ? "계산 불가" : pct(dash.peak_equity ? (dash.drawdown_equity ?? dash.equity) / dash.peak_equity - 1 : 0)}</span></div>
       </div>
 

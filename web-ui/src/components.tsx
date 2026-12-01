@@ -14,6 +14,7 @@ const LANE_OF: Record<string, 0 | 1 | 2> = { BUY: 0, ADD: 0, HOLD: 1, TRIM: 2, S
 const DIR_LANE: Record<string, number> = { buy_side: 0, hold: 1, sell_side: 2 };
 
 export const usd = (n: number) => `$${n.toLocaleString("en-US", { maximumFractionDigits: 2, minimumFractionDigits: 2 })}`;
+export const won = (n: number) => `${Math.round(n).toLocaleString("ko-KR")}원`;
 export const pct = (n: number) => `${n >= 0 ? "+" : ""}${(n * 100).toFixed(1)}%`;
 
 export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
