@@ -25,11 +25,13 @@ SEAT_IDS = ["chart_trend", "chart_volume", "chart_candle", "chart_indicator", "n
 
 # Free-first chains per seat; providers within a team are mixed (spec §7.5). Paid providers (PAID_TAIL) are built
 # into every chain when their keys exist but used only for seats the user selected (CostConfig.paid_seats), and
-# only after every free provider failed (cost control, plan §9).
+# only after every free provider failed (cost control, plan §9). Images go to Gemini only: groq_vision is out of the
+# default chains (C41, its only remaining Groq model is a preview); a text provider gets the chart seats' request
+# without the image and keeps their text / number analysis.
 DEFAULT_CHAINS: dict[str, list[str]] = {
-    "chart_trend": ["gemini", "groq_vision", "groq"],
+    "chart_trend": ["gemini", "groq"],
     "chart_volume": ["groq", "gemini_lite", "groq_alt"],
-    "chart_candle": ["groq_vision", "gemini", "groq"],
+    "chart_candle": ["gemini", "groq"],
     "chart_indicator": ["gemini_lite", "groq", "groq_alt"],
     "news_news": ["groq", "gemini_lite", "groq_alt"],
     "news_fundamental": ["gemini", "groq", "gemini_lite"],

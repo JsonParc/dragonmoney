@@ -10,9 +10,9 @@ on every ledger row):
 - OpenAI: https://developers.openai.com/api/docs/pricing
 - Anthropic: https://platform.claude.com/docs/en/about-claude/pricing — Haiku 5.5 has a >100k-token tier; the higher
   rate is used (never under-counts).
-- Groq: no per-token price published for the configured models, which were shut down (llama-3.3-70b-versatile
-  2026-08-16, qwen/qwen3-32b and llama-4-scout 2026-07-17; https://console.groq.com/docs/deprecations). They have no
-  price here, so they can only run as verified free (cost 0).
+- Groq: never called at a cost (output not proven bounded), so no Groq price is needed; Groq runs only as verified
+  free (cost 0). The old models were shut down (llama-3.3-70b-versatile 2026-08-16, qwen/qwen3-32b and
+  llama-4-scout 2026-07-17; https://console.groq.com/docs/deprecations) and were replaced in C41.
 A model without a price is never called at a cost.
 
 BOUNDS (why a reservation is a worst case, not a guess):
@@ -38,8 +38,12 @@ PRICE_VERSION = "2026-12-01-official"
 DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
     "gemini_lite": "gemini-2.5-flash-lite",
-    "groq": "llama-3.3-70b-versatile",
-    "groq_alt": "qwen/qwen3-32b",
+    # C41 (2026-12-02): the former Groq models were shut down; these are Groq production models with no shutdown
+    # announced (console.groq.com/docs/models, /docs/deprecations)
+    "groq": "openai/gpt-oss-120b",
+    "groq_alt": "openai/gpt-oss-20b",
+    # shut down 2026-07-17 and OUT of every default chain (C41): Groq's only vision model left is a preview, which
+    # Groq does not recommend for production; images stay with Gemini. Only used if a seat override names it.
     "groq_vision": "meta-llama/llama-4-scout-17b-16e-instruct",
     "openai": "gpt-5-mini",
     "anthropic": "claude-opus-5-5",
