@@ -44,6 +44,7 @@ class DebateContext(BaseModel):
     product_note: str | None = None
     fundamentals_digest: list[str] = []
     regime: dict[str, str] = {}  # multi-axis market-regime tags known at decision time (recorded, not acted on)
+    regression: dict = {}  # descriptive evidence; no extra voter or direct order signal
 
 
 class DebateResult(BaseModel):
@@ -141,7 +142,8 @@ class DebateEngine:
                             referee_summary=summary, held=ctx.holding is not None,
                             first_direction=first_direction,
                             meta={"prompt_version": prompt_version(), "debate_config": self.cfg.model_dump(),
-                                  "weights": dict(weights), "regime": dict(ctx.regime)})
+                                  "weights": dict(weights), "regime": dict(ctx.regime),
+                                  "regression": dict(ctx.regression)})
 
 
 def save_result(session, result: DebateResult) -> int:

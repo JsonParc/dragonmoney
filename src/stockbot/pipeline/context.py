@@ -120,7 +120,18 @@ def build_context(deps, ticker: str, as_of: date, kind: str, holding: PositionVi
                          news_digest=news_lines, macro_digest=macro_digest(deps, as_of),
                          scoreboard_text=deps.scoreboard.summary_text(), product_note=note,
                          fundamentals_digest=_fundamentals(deps, ticker, etf),
+                         regression=_regression(deps, bars, as_of),
                          regime=_regime(deps, bars, as_of, clusters))
+
+
+def _regression(deps, bars, as_of):
+    from stockbot.signals.regression import regression_evidence
+
+    try:
+        spy = deps.prices.get_bars("SPY", as_of, 61)
+    except Exception:
+        spy = bars.iloc[0:0]
+    return regression_evidence(bars, spy, as_of)
 
 
 def _regime(deps, bars, as_of: date, clusters) -> dict[str, str]:

@@ -20,6 +20,10 @@
 
 명령과 진행 상황은 [사용자 명령 기록](docs/user-commands.md), 명칭은 [WUGA 대응표](docs/wuga-naming.md), 채점 이력은 [변경 기록](docs/scoring-changelog.md), 비용 설계는 [계획서](docs/superpowers/specs/2026-12-01-llm-cost-control-plan.md)를 참고하세요.
 
+`feat/regression-evidence`에는 차트팀과 거시경제 담당이 참고하는 회귀분석 도구를 추가했습니다.
+저장된 최근 60개 종가의 추세와 60개 일수익률의 SPY 민감도를 Python으로 계산해 토론 입력·기록에 넣습니다.
+표본 내 설명력은 미래 예측 정확도가 아니며, 데이터가 부족하면 분석 불가로 표시합니다. 추가 투표 좌석이나 직접 주문 신호는 없습니다.
+
 ## 내 PC에서 실행 (Windows)
 
 1. Python 3.11+ 와 Node.js 20+ 설치

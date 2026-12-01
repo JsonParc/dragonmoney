@@ -8,6 +8,7 @@ from stockbot.debate.cards import vocabulary_text
 from stockbot.debate.schema import Opinion, OpinionBody, Team
 from stockbot.debate.seats import Seat
 from stockbot.llm.base import LLMRequest
+from stockbot.signals.regression import GUIDANCE as REGRESSION_GUIDANCE, VERSION as REGRESSION_VERSION
 
 if TYPE_CHECKING:
     from stockbot.debate.engine import DebateContext
@@ -37,7 +38,8 @@ def prompt_version() -> str:
 
     from stockbot.debate.seats import DEFAULT_SEATS
 
-    parts = [_RULES, _HELD_ACTIONS, _NEW_ACTIONS, _schema(), vocabulary_text(), _REFEREE_SYSTEM]
+    parts = [_RULES, _HELD_ACTIONS, _NEW_ACTIONS, _schema(), vocabulary_text(), _REFEREE_SYSTEM,
+             REGRESSION_GUIDANCE, REGRESSION_VERSION]
     parts += [f"{s.seat_id}|{s.role_ko}|{s.persona}" for s in DEFAULT_SEATS]
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
@@ -86,6 +88,11 @@ def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinio
         if seat.seat_id == "news_case" or ctx.case_digest:
             lines.append("[과거 유사 사례]")
             lines.append(ctx.case_digest or "- 사례집 미구축 (일반적 패턴으로 추정할 것)")
+    if ctx.regression and (seat.team == Team.CHART or seat.seat_id == "news_macro"):
+        lines.append("\n[회귀분석: Python 계산]")
+        lines.append(REGRESSION_GUIDANCE)
+        lines.append(json.dumps(ctx.regression, ensure_ascii=False, allow_nan=False,
+                               separators=(",", ":")))
     if ctx.scoreboard_text:
         lines.append("\n[점수판]\n" + ctx.scoreboard_text)
     if round >= 1 and prior:
