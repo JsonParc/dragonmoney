@@ -110,7 +110,8 @@ class DailyCycle:
             if t:
                 trips.append(t.message)
         if circuit_breaker_tripped(pf, cfg.risk):
-            trips.append(f"서킷브레이커: 고점 대비 {pf.equity / pf.peak_equity - 1:+.1%}")
+            trips.append(f"서킷브레이커: 고점 대비 {pf.drawdown_equity / pf.peak_equity - 1:+.1%} "
+                         f"(해제: /resetpeak 후 /resume, PIN)")
         return trips
 
     def _recent_orders(self, now: datetime) -> list:

@@ -41,7 +41,7 @@ export type Mode = {
 };
 export type Position = { ticker: string; qty: number; avg_price: number; last_price: number; pnl_pct: number; value: number };
 export type Dashboard = {
-  equity: number; cash: number; peak_equity: number; budget_usd: number; positions: Position[]; mode: Mode;
+  equity: number; cash: number; peak_equity: number; drawdown_equity?: number; budget_usd: number; positions: Position[]; mode: Mode;
   pending_count: number; failing: string[]; cost: { spend: number; cap: number; state: string };
   equity_curve: { date: string; equity: number; spy: number | null }[];
   debate_value?: DebateValue;

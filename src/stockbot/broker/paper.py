@@ -51,6 +51,12 @@ class PaperBroker:
             s.commit()
             return row.peak_equity
 
+    def reset_peak(self) -> None:
+        """/resetpeak (PIN): forget the high-water mark; the next portfolio view sets it to the equity then."""
+        with self._sf() as s:
+            s.get(PaperCash, 1).peak_equity = 0.0
+            s.commit()
+
     def positions(self) -> dict[str, PositionView]:
         with self._sf() as s:
             return {p.ticker: PositionView(ticker=p.ticker, qty=p.qty, avg_price=p.avg_price, last_price=p.avg_price)

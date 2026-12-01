@@ -192,4 +192,4 @@ def forced_stop_losses(pf: PortfolioView, cfg: RiskConfig, as_of: date) -> list[
 
 
 def circuit_breaker_tripped(pf: PortfolioView, cfg: RiskConfig) -> bool:
-    return pf.peak_equity > 0 and pf.equity / pf.peak_equity - 1 <= cfg.circuit_breaker_dd
+    return pf.peak_equity > 0 and pf.drawdown_equity / pf.peak_equity - 1 <= cfg.circuit_breaker_dd

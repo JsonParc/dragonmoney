@@ -24,10 +24,17 @@ class PortfolioView(BaseModel):
     cash: float
     positions: dict[str, PositionView] = {}
     peak_equity: float
+    # real mode: the bot's own money (budget + its P&L) for the drawdown breaker; None = use equity
+    dd_equity: float | None = None
 
     @property
     def equity(self) -> float:
         return self.cash + sum(p.value for p in self.positions.values())
+
+    @property
+    def drawdown_equity(self) -> float:
+        """What peak_equity is compared with: the bot's own money in real mode, else equity."""
+        return self.equity if self.dd_equity is None else self.dd_equity
 
     @property
     def invested(self) -> float:

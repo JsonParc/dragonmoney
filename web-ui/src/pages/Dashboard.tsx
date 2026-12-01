@@ -99,7 +99,7 @@ export default function Dashboard({ dash }: { dash: Dash | null; refresh: () => 
       <div className="panel rows">
         <div className="row"><span>데이터·AI 연결</span><span className={dash.failing.length ? "down" : "up"}>{dash.failing.length ? `장애: ${dash.failing.join(", ")}` : "정상"}</span></div>
         <div className="row"><span>이번 달 AI 비용</span><span className={`num ${costRatio >= 0.8 ? "down" : ""}`}>{usd(dash.cost.spend)} / {usd(dash.cost.cap)}</span></div>
-        <div className="row"><span>고점 대비</span><span className="num">{pct(dash.peak_equity ? dash.equity / dash.peak_equity - 1 : 0)}</span></div>
+        <div className="row"><span>고점 대비</span><span className="num">{pct(dash.peak_equity ? (dash.drawdown_equity ?? dash.equity) / dash.peak_equity - 1 : 0)}</span></div>
       </div>
 
       {dash.debate_value && <DebateValuePanel v={dash.debate_value} />}

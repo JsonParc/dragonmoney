@@ -424,6 +424,21 @@ def resolve_order(deps, oid: int, action: str, now: datetime, qty: int | None = 
     return True, "🧹 " + done
 
 
+# ------------------------------------------------------------------ /resetpeak
+def reset_peak(deps) -> str:
+    """/resetpeak (PIN): re-base the drawdown breaker's high-water mark at the current level (final review I1:
+    otherwise a tripped breaker re-pauses after every /resume). Real mode: the bot's own P&L; paper: paper
+    equity. Does not unpause and changes no order."""
+    fn = getattr(deps.broker, "reset_peak", None)
+    if not callable(fn):
+        return "이 브로커는 고점 기록을 초기화할 수 없습니다."
+    fn()
+    log.warning("drawdown peak re-based by the user (/resetpeak)")
+    return ("고점 대비 손실 기준(고점)을 지웠습니다. 다음 점검 때 그 시점 금액을 새 고점으로 잡습니다.\n"
+            "실전 모드는 계좌 현금이 아니라 봇 자신의 손익(투입금 한도 + 실현·평가 손익) 기준입니다.\n"
+            "일시정지는 그대로입니다. 확인 후 /resume (PIN)")
+
+
 # ------------------------------------------------------------------ /resetloss
 LOSS_KEYS = {DAY_START_KEY: "하루 손실 기준값", LOSS_ALERT_KEY: "손실 알림 기록", REPAUSE_NOTE_KEY: "재정지 알림 기록"}
 

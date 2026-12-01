@@ -20,7 +20,8 @@ def dashboard(deps, now: datetime) -> dict:
               "spy": (x.spy_close / base.spy_close * snaps[0].equity) if (base and x.spy_close) else None}
              for x in snaps]
     return {
-        "equity": pf.equity, "cash": pf.cash, "peak_equity": pf.peak_equity, "budget_usd": cfg.budget_usd,
+        "equity": pf.equity, "cash": pf.cash, "peak_equity": pf.peak_equity, "drawdown_equity": pf.drawdown_equity,
+        "budget_usd": cfg.budget_usd,
         "positions": [{**p.model_dump(), "pnl_pct": p.pnl_pct, "value": p.value} for p in pf.positions.values()],
         "mode": cfg.mode.model_dump(), "pending_count": len(deps.approvals.pending(now)),
         "health": {k: {**v, "at": v["at"].isoformat() if v.get("at") else None} for k, v in deps.health.status().items()},

@@ -24,7 +24,7 @@ HELP = """명령어
 /mode paper|real 브로커 전환 (PIN)  /budget 금액 투입금 한도 (PIN)  /liquidate 전량 매도 (PIN)
 /kischeck KIS 연결 점검  /orders 처리 안 된 KIS 주문
 /resolve 번호 cancelled | filled 수량 가격  앱에서 확인한 주문 정리 (PIN)
-/resetloss 실전 하루 손실 기준 초기화 (PIN)
+/resetloss 실전 하루 손실 기준 초기화 (PIN)  /resetpeak 고점 대비 손실 기준 초기화 (PIN)
 /cost 이번 달 AI 비용  /perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
 /backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)"""
 
@@ -45,6 +45,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("orders", "처리 안 된 KIS 주문"),
     ("resolve", "앱에서 확인한 주문 정리 (PIN)"),
     ("resetloss", "실전 하루 손실 기준 초기화 (PIN)"),
+    ("resetpeak", "고점 대비 손실 기준 초기화 (PIN)"),
     ("cost", "이번 달 AI 비용"),
     ("perf", "수익률 요약"),
     ("backup", "지금 백업"),
@@ -411,6 +412,8 @@ class CommandService:
             return self._ask_pin(chat_id, "resolve", arg, now)
         if cmd == "/resetloss":
             return self._ask_pin(chat_id, "resetloss", "", now)
+        if cmd == "/resetpeak":
+            return self._ask_pin(chat_id, "resetpeak", "", now)
         if cmd == "/resume":
             return self._ask_pin(chat_id, "resume", "", now)
         if cmd == "/mode" and arg in ("paper", "real"):
@@ -490,6 +493,10 @@ class CommandService:
             from stockbot.broker.ops import reset_loss
 
             return Reply(reset_loss(self.d, now))
+        if action == "resetpeak":
+            from stockbot.broker.ops import reset_peak
+
+            return Reply(reset_peak(self.d))
         return Reply("알 수 없는 요청입니다.")
 
     def _pending(self, now: datetime) -> Reply:
