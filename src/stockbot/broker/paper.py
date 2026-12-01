@@ -51,11 +51,17 @@ class PaperBroker:
             s.commit()
             return row.peak_equity
 
-    def reset_peak(self) -> None:
-        """/resetpeak (PIN): forget the high-water mark; the next portfolio view sets it to the equity then."""
+    def reset_peak(self, pos: dict[str, PositionView], budget: float | None = None) -> tuple[float, float]:
+        """/resetpeak (PIN): fix the high-water mark at the paper equity NOW (cash + `pos`, priced by the caller).
+        Returns (old peak, new peak). Raises ValueError for a non-positive or unreadable equity."""
+        equity = self.cash() + sum(p.value for p in pos.values())
+        if not (math.isfinite(equity) and equity > 0):
+            raise ValueError(f"모의 평가금액이 0 이하이거나 숫자가 아님: {equity!r}")
         with self._sf() as s:
-            s.get(PaperCash, 1).peak_equity = 0.0
+            row = s.get(PaperCash, 1)
+            old, row.peak_equity = row.peak_equity, equity
             s.commit()
+        return old, equity
 
     def positions(self) -> dict[str, PositionView]:
         with self._sf() as s:

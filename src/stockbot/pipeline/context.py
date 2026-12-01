@@ -41,11 +41,17 @@ class PriceMarket:
         return self.prices.adv_shares(t, self.as_of)
 
 
-def portfolio_view(deps, mkt) -> PortfolioView:
+def priced_positions(deps, mkt) -> dict[str, PositionView]:
+    """The broker's positions priced by `mkt` (the average price when the market has none)."""
     pos = {}
     for t, p in deps.broker.positions().items():
         last = mkt.last_price(t) or p.avg_price
         pos[t] = PositionView(ticker=t, qty=p.qty, avg_price=p.avg_price, last_price=last)
+    return pos
+
+
+def portfolio_view(deps, mkt) -> PortfolioView:
+    pos = priced_positions(deps, mkt)
     cash = deps.broker.cash()
     basis = getattr(deps.broker, "live_drawdown", None)
     dd = basis(pos, deps.runtime().budget_usd) if callable(basis) else None

@@ -1,18 +1,27 @@
-"""Final review I1: the drawdown circuit breaker must follow the bot's own money, not the account's cash.
+"""Final review I1 (+ Codex re-review §7.8): the drawdown circuit breaker follows the bot's own money.
 
-Real mode: drawdown equity = budget + the bot's realized P&L + unrealized P&L of the bot's own holdings. Deposits,
-withdrawals, dollar moves and the user's own buys in the app change KIS cash but not this number. The peak is
-stored as a P&L level, so changing the budget does not trip the breaker, and /resetpeak (PIN) re-bases it."""
+Real mode: drawdown equity = budget + the bot's P&L from its OWN fill ledger (sell proceeds - buy costs + the
+value of the bot's remaining shares). KIS cash and KIS average prices are never used, so deposits, withdrawals,
+dollar moves and the user's own buys (even of the same ticker) do not move it. The peak is stored as a P&L level,
+so changing the budget does not trip the breaker. /resetpeak (PIN) fixes the peak at the level verified when the
+command runs, and refuses when that level is not positive or cannot be read."""
+import itertools
+import math
 from datetime import timedelta
 
 from kis_fake import BALANCE_PATH, PRESENT_PATH, balance_body, present_balance_body
 from sqlalchemy import select
-from test_switching import NOW, OLD, add_bot_buy, build, read_kv
+from test_switching import NOW, OLD, build, kv, read_kv
 
+from stockbot.broker.ops import reset_peak
+from stockbot.config import RiskConfig
 from stockbot.models import OrderRow
 from stockbot.pipeline.context import portfolio_view
+from stockbot.risk.portfolio import PortfolioView
 from stockbot.risk.rules import circuit_breaker_tripped
 from stockbot.telegram.commands import CommandService
+
+_seq = itertools.count(1)
 
 
 class Mkt:
@@ -45,16 +54,25 @@ def ask(svc, text):
     return r.text if r else ""
 
 
-def add_bot_sell(d, ticker="AAPL", qty=1, price=100.0, pnl=-50.0):
+def fill(d, side, ticker="AAPL", qty=1, price=100.0, realized=None):
+    """One filled live row of the bot's own (its ledger)."""
+    n = next(_seq)
+    at = (OLD + timedelta(days=1, minutes=n)).replace(tzinfo=None)
     with d.session_factory() as s:
-        s.add(OrderRow(idempotency_key=f"botsell:{ticker}:{qty}:{pnl}", ticker=ticker, side="sell", qty=qty,
-                       kind="sell", limit_price=price, status="filled", fill_qty=qty, fill_price=price,
-                       realized_pnl=pnl, created_at=(OLD + timedelta(days=2)).replace(tzinfo=None),
-                       filled_at=(OLD + timedelta(days=2)).replace(tzinfo=None),
-                       message="ODNO=777;ODT=20200103", broker="kis_live"))
+        s.add(OrderRow(idempotency_key=f"ledger:{n}", ticker=ticker, side=side, qty=qty,
+                       kind="new_buy" if side == "buy" else "sell", limit_price=price, status="filled",
+                       fill_qty=qty, fill_price=price, realized_pnl=realized, created_at=at, filled_at=at,
+                       message=f"ODNO={9000 + n};ODT=20200102", broker="kis_live"))
         s.commit()
 
 
+def loss(d, amount, ticker="AAPL"):
+    """A closed round trip of the bot losing `amount` dollars."""
+    fill(d, "buy", ticker, 1, 1000.0)
+    fill(d, "sell", ticker, 1, 1000.0 - amount)
+
+
+# ------------------------------------------------------------------ the basis
 def test_withdrawal_does_not_trip_the_breaker():
     d, sw, fake = build(cash="5000.00")
     set_budget(d, 500)
@@ -74,7 +92,7 @@ def test_users_own_buy_in_the_app_does_not_trip_the_breaker():
 def test_bots_own_loss_trips_the_breaker():
     d, sw, fake = build(cash="1000.00")
     set_budget(d, 500)
-    add_bot_buy(d, qty=3, price=150.0)
+    fill(d, "buy", qty=3, price=150.0)
     account(fake, d, "1000.00", [("AAPL", 3, "150.00", "150.00")])
     assert tripped(d, {"AAPL": 150.0})[0] is False
     hit, pf = tripped(d, {"AAPL": 100.0})                     # -$150 of a $500 budget = -30%
@@ -82,21 +100,58 @@ def test_bots_own_loss_trips_the_breaker():
     assert pf.drawdown_equity == 350.0 and pf.peak_equity == 500.0
 
 
-def test_realized_losses_count():
+def test_manual_buy_of_the_same_ticker_does_not_hide_the_bots_loss():
+    """Codex §7.8 P1: the KIS average mixes the user's cheaper shares in; the bot's ledger does not."""
     d, sw, fake = build(cash="1000.00")
     set_budget(d, 500)
-    add_bot_sell(d, pnl=-120.0)                                # -24% of the budget
-    assert tripped(d)[0] is True
+    fill(d, "buy", qty=3, price=150.0)
+    account(fake, d, "1000.00", [("AAPL", 3, "150.00", "150.00")])
+    assert tripped(d, {"AAPL": 100.0})[0] is True
+    account(fake, d, "700.00", [("AAPL", 6, "125.00", "100.00")])   # user bought 3 @ $100 in the app
+    hit, pf = tripped(d, {"AAPL": 100.0})
+    assert hit is True and pf.drawdown_equity == 350.0          # still -$150 (-30%), not -$75
+
+
+def test_realized_losses_count_from_the_ledger_not_the_stored_pnl():
+    d, sw, fake = build(cash="1000.00")
+    set_budget(d, 500)
+    fill(d, "buy", price=1000.0)
+    fill(d, "sell", price=880.0, realized=-5.0)                # stored P&L used the mixed KIS average
+    hit, pf = tripped(d)
+    assert hit is True and pf.drawdown_equity == 380.0         # -$120 by the ledger: -24%
 
 
 def test_gains_raise_the_peak_and_a_giveback_trips():
     d, sw, fake = build(cash="1000.00")
     set_budget(d, 500)
-    add_bot_buy(d, qty=10, price=50.0)
+    fill(d, "buy", qty=10, price=50.0)
     account(fake, d, "1000.00", [("AAPL", 10, "50.00", "50.00")])
     assert tripped(d, {"AAPL": 75.0})[0] is False             # +$250: peak 750
     assert read_kv(d, "kis_live_peak_pnl") == 250.0
     assert tripped(d, {"AAPL": 59.0})[0] is True              # 590 / 750 = -21%
+
+
+def test_bot_shares_missing_from_the_account_count_as_lost():
+    """Shares the ledger says the bot holds but KIS does not (sold by hand): no value (fail closed)."""
+    d, sw, fake = build(cash="1000.00")
+    set_budget(d, 500)
+    fill(d, "buy", qty=3, price=40.0)
+    account(fake, d, "1000.00", [("AAPL", 1, "40.00", "40.00")])
+    hit, pf = tripped(d, {"AAPL": 40.0})
+    assert pf.drawdown_equity == 420.0 and hit is False        # 2 shares unaccounted: -$80
+
+
+def test_unreadable_ledger_trips_but_does_not_raise():
+    """A bot fill without a price: the breaker blocks buys; the view still works (stop-losses must run)."""
+    d, sw, fake = build(cash="1000.00")
+    set_budget(d, 500)
+    fill(d, "buy", price=100.0)
+    with d.session_factory() as s:
+        s.execute(OrderRow.__table__.update().values(fill_price=None))
+        s.commit()
+    hit, pf = tripped(d)
+    assert hit is True and math.isnan(pf.drawdown_equity)
+    assert read_kv(d, "kis_live_peak_pnl") is None             # nothing unreadable is stored
 
 
 def test_raising_the_budget_never_trips():
@@ -107,12 +162,27 @@ def test_raising_the_budget_never_trips():
     assert tripped(d)[0] is False
 
 
+def test_non_positive_bot_capital_always_trips():
+    """Codex §7.8 P2: budget $500, P&L -$600 (and a stored peak at the same level) still trips."""
+    d, sw, fake = build(cash="1000.00")
+    set_budget(d, 500)
+    loss(d, 600.0)
+    kv(d, "kis_live_peak_pnl", -600.0)                         # as if the peak had been re-based there
+    hit, pf = tripped(d)
+    assert hit is True and pf.drawdown_equity == -100.0
+
+
+def test_paper_rule_unchanged_for_a_zero_peak():
+    assert circuit_breaker_tripped(PortfolioView(cash=0, positions={}, peak_equity=0), RiskConfig()) is False
+
+
+# ------------------------------------------------------------------ /resetpeak
 def test_resetpeak_rebases_after_a_trip_and_needs_the_pin():
     d, sw, fake = build(cash="1000.00")
     set_budget(d, 500)
-    add_bot_sell(d, pnl=-50.0)
-    assert tripped(d)[0] is False                              # peak 0, pnl -50: -10%
-    add_bot_sell(d, ticker="MSFT", pnl=-70.0)
+    loss(d, 50.0)
+    assert tripped(d)[0] is False                              # peak 0, P&L -50: -10%
+    loss(d, 70.0, ticker="MSFT")
     assert tripped(d)[0] is True                               # -120: -24%
     svc = CommandService(d, d.settings)
     assert "PIN" in ask(svc, "/resetpeak")
@@ -120,25 +190,60 @@ def test_resetpeak_rebases_after_a_trip_and_needs_the_pin():
     assert tripped(d)[0] is True
     assert "PIN" in ask(svc, "/resetpeak")
     text = ask(svc, "1234")
-    assert "고점" in text and "/resume" in text
-    assert tripped(d)[0] is False                              # re-based at the current P&L (-120)
-    assert read_kv(d, "kis_live_peak_pnl") == -120.0
-    add_bot_sell(d, ticker="NVDA", pnl=-80.0)                  # 300 / 380 = -21%: a new loss still trips
+    assert "고점" in text and "/resume" in text and "$380" in text
+    assert read_kv(d, "kis_live_peak_pnl") == -120.0           # fixed when the command ran
+    assert tripped(d)[0] is False
+    loss(d, 80.0, ticker="NVDA")                               # 300 / 380 = -21%: a new loss still trips
     assert tripped(d)[0] is True
+
+
+def test_resetpeak_fixes_the_level_at_command_time():
+    """Codex §7.8 P2(3): a loss after the command but before the next check must not be absorbed."""
+    d, sw, fake = build(cash="1000.00")
+    set_budget(d, 500)
+    loss(d, 120.0)
+    assert tripped(d)[0] is True
+    reset_peak(d, NOW)                                         # bot capital now $380
+    loss(d, 80.0, ticker="MSFT")                               # before any portfolio view
+    hit, pf = tripped(d)
+    assert hit is True and pf.peak_equity == 380.0             # 300 / 380 - 1 = -21%
+
+
+def test_resetpeak_refuses_non_positive_capital():
+    """Codex §7.8 P2: re-basing at -$100 would switch the breaker off."""
+    d, sw, fake = build(cash="1000.00")
+    set_budget(d, 500)
+    loss(d, 600.0)
+    assert tripped(d)[0] is True
+    before = read_kv(d, "kis_live_peak_pnl")
+    text = reset_peak(d, NOW)
+    assert "초기화하지 않았습니다" in text
+    assert read_kv(d, "kis_live_peak_pnl") == before
+    assert tripped(d)[0] is True
+
+
+def test_resetpeak_refuses_an_unreadable_ledger():
+    d, sw, fake = build(cash="1000.00")
+    set_budget(d, 500)
+    fill(d, "buy", price=100.0)
+    with d.session_factory() as s:
+        s.execute(OrderRow.__table__.update().values(fill_price=None))
+        s.commit()
+    assert "초기화하지 않았습니다" in reset_peak(d, NOW)
+    assert read_kv(d, "kis_live_peak_pnl") is None
 
 
 def test_paper_resetpeak_rebases_the_paper_peak():
     d, sw, fake = build(mode="paper")
-    paper = sw.paper
-    paper.update_peak(20_000.0)                                # an old high-water mark
+    sw.paper.update_peak(20_000.0)                             # an old high-water mark
     pf = portfolio_view(d, Mkt())
     assert circuit_breaker_tripped(pf, d.runtime().risk) is True
     svc = CommandService(d, d.settings)
     ask(svc, "/resetpeak")
     ask(svc, "1234")
+    assert sw.paper.peak_equity() == pf.equity                 # fixed at command time
     pf = portfolio_view(d, Mkt())
     assert circuit_breaker_tripped(pf, d.runtime().risk) is False
-    assert pf.peak_equity == pf.equity
 
 
 def test_resetpeak_does_not_unpause():
@@ -160,3 +265,16 @@ def test_dashboard_reports_the_drawdown_basis():
     set_budget(d, 500)
     data = dashboard(d, NOW)
     assert data["drawdown_equity"] == 500.0 and data["peak_equity"] == 500.0   # not the $100 of account cash
+
+
+def test_dashboard_survives_an_unreadable_ledger():
+    import json
+    from stockbot.web.views import dashboard
+    d, sw, fake = build(cash="100.00")
+    fill(d, "buy", price=100.0)
+    with d.session_factory() as s:
+        s.execute(OrderRow.__table__.update().values(fill_price=None))
+        s.commit()
+    data = dashboard(d, NOW)
+    json.dumps(data, allow_nan=False, default=str)             # strict JSON: no NaN
+    assert data["drawdown_equity"] is None and data["peak_equity"] is None

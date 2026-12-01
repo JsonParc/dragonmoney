@@ -15,7 +15,8 @@ from stockbot.pipeline.context import PriceMarket, build_context, portfolio_view
 from stockbot.pipeline.news_watch import ingest_news
 from stockbot.pipeline.stop_alerts import notify_stop_loss_decided, notify_stop_loss_updates
 from stockbot.risk.guards import check_churn, check_consecutive_losses, check_daily_limits
-from stockbot.risk.rules import apply_risk, circuit_breaker_tripped, decision_to_intents, forced_stop_losses
+from stockbot.risk.rules import (apply_risk, circuit_breaker_tripped, decision_to_intents, drawdown_text,
+                                 forced_stop_losses)
 from stockbot.secrets_filter import redact
 from stockbot.settings_store import get_kv, set_kv
 from stockbot.signals.screener import screen
@@ -110,8 +111,7 @@ class DailyCycle:
             if t:
                 trips.append(t.message)
         if circuit_breaker_tripped(pf, cfg.risk):
-            trips.append(f"서킷브레이커: 고점 대비 {pf.drawdown_equity / pf.peak_equity - 1:+.1%} "
-                         f"(해제: /resetpeak 후 /resume, PIN)")
+            trips.append(f"서킷브레이커: {drawdown_text(pf)} (해제: /resetpeak 후 /resume, PIN)")
         return trips
 
     def _recent_orders(self, now: datetime) -> list:

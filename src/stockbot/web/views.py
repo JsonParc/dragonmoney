@@ -1,6 +1,7 @@
 """Read-only view payloads shared by the live web API and the exported training file (static site)."""
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 from sqlalchemy import select
@@ -8,6 +9,11 @@ from sqlalchemy import select
 from stockbot.models import DebateRow, EquitySnapshot
 from stockbot.pipeline.context import PriceMarket, portfolio_view
 from stockbot.telegram.commands import last_session
+
+
+def _finite(x: float) -> float | None:
+    """None for NaN/inf (an unreadable drawdown basis): strict JSON has no NaN."""
+    return x if math.isfinite(x) else None
 
 
 def dashboard(deps, now: datetime) -> dict:
@@ -20,7 +26,7 @@ def dashboard(deps, now: datetime) -> dict:
               "spy": (x.spy_close / base.spy_close * snaps[0].equity) if (base and x.spy_close) else None}
              for x in snaps]
     return {
-        "equity": pf.equity, "cash": pf.cash, "peak_equity": pf.peak_equity, "drawdown_equity": pf.drawdown_equity,
+        "equity": pf.equity, "cash": pf.cash, "peak_equity": _finite(pf.peak_equity), "drawdown_equity": _finite(pf.drawdown_equity),
         "budget_usd": cfg.budget_usd,
         "positions": [{**p.model_dump(), "pnl_pct": p.pnl_pct, "value": p.value} for p in pf.positions.values()],
         "mode": cfg.mode.model_dump(), "pending_count": len(deps.approvals.pending(now)),

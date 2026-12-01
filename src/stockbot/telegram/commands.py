@@ -496,7 +496,7 @@ class CommandService:
         if action == "resetpeak":
             from stockbot.broker.ops import reset_peak
 
-            return Reply(reset_peak(self.d))
+            return Reply(reset_peak(self.d, now))
         return Reply("알 수 없는 요청입니다.")
 
     def _pending(self, now: datetime) -> Reply:

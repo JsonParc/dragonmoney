@@ -192,4 +192,19 @@ def forced_stop_losses(pf: PortfolioView, cfg: RiskConfig, as_of: date) -> list[
 
 
 def circuit_breaker_tripped(pf: PortfolioView, cfg: RiskConfig) -> bool:
-    return pf.peak_equity > 0 and pf.drawdown_equity / pf.peak_equity - 1 <= cfg.circuit_breaker_dd
+    eq, peak = pf.drawdown_equity, pf.peak_equity
+    if not (math.isfinite(eq) and math.isfinite(peak)):
+        return True  # cannot tell the drawdown: no new buys
+    if pf.dd_equity is not None and (eq <= 0 or peak <= 0):
+        return True  # real mode: the bot's own money is gone (Codex §7.8 P2)
+    return peak > 0 and eq / peak - 1 <= cfg.circuit_breaker_dd
+
+
+def drawdown_text(pf: PortfolioView) -> str:
+    """'고점 대비 -24.0%' (or why the number is missing) for alerts."""
+    eq, peak = pf.drawdown_equity, pf.peak_equity
+    if not (math.isfinite(eq) and math.isfinite(peak)):
+        return "고점 대비 손실을 계산할 수 없음 (봇 체결 기록 확인 필요)"
+    if peak <= 0 or eq <= 0:
+        return f"봇 자본 ${eq:,.2f} (0 이하)"
+    return f"고점 대비 {eq / peak - 1:+.1%}"

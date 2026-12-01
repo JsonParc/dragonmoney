@@ -56,7 +56,6 @@ UNKNOWN_CUR_KEY = "kis_unknown_current"  # foreign items found by the latest syn
 UNKNOWN_ALERTED_KEY = "kis_unknown_alerted"
 PEAK_KEY = "kis_live_peak_equity"
 PEAK_PNL_KEY = "kis_live_peak_pnl"  # the bot's highest P&L level seen in real mode (drawdown breaker, I1)
-PEAK_RESET = "reset"                # /resetpeak: the next check re-bases the peak at the P&L then
 FOREIGN_REASON = "실계좌에 봇이 모르는 보유/주문"
 CONN_REASON = "실전 연결 오류"
 ERRORS_REASON = "실전 API 연속 오류"
@@ -237,41 +236,82 @@ class SwitchingBroker:
             s.commit()
         return peak
 
+    def bot_ledger_pnl(self, pos: dict[str, PositionView]) -> float:
+        """The bot's P&L from its OWN fill ledger (kis_live rows with fills): sell proceeds - buy costs + the value
+        of the shares the ledger says the bot still holds, priced from `pos` and capped at what KIS holds (shares
+        gone from the account count as lost). KIS average prices are never used, so the user's own buys of the
+        same ticker cannot dilute a bot loss (Codex §7.8 P1). Fees are not included. Raises ValueError when the
+        ledger cannot be read (a fill without a usable price, more sold than bought)."""
+        flow = 0.0
+        net: dict[str, int] = defaultdict(int)
+        with self._sf() as s:
+            rows = s.execute(select(OrderRow.ticker, OrderRow.side, OrderRow.fill_qty, OrderRow.fill_price).where(
+                OrderRow.broker == self.live.name, OrderRow.fill_qty > 0)).all()
+        for t, side, q, p in rows:
+            if not (isinstance(p, (int, float)) and math.isfinite(p) and p > 0):
+                raise ValueError(f"봇 체결 기록에 체결가가 없음: {t} {side} {q}주")
+            flow += q * p if side == "sell" else -q * p
+            net[t] += q if side == "buy" else -q
+        value = 0.0
+        for t, n in net.items():
+            if n < 0:
+                raise ValueError(f"봇 체결 기록상 산 것보다 많이 팜: {t} {n}주")
+            p = pos.get(t)
+            if n and p is not None:
+                value += min(n, p.qty) * p.last_price
+        pnl = flow + value
+        if not math.isfinite(pnl):
+            raise ValueError("봇 손익이 숫자가 아님")
+        return pnl
+
     def live_drawdown(self, pos: dict[str, PositionView], budget: float) -> tuple[float, float] | None:
         """Real mode: (drawdown equity, peak) on the bot's own money, else None (paper uses its own cash).
 
-        drawdown equity = budget + the bot's realized P&L + unrealized P&L of `pos` (the bot's holdings, priced
-        by the caller). Deposits, withdrawals, dollar moves and the user's own buys change KIS cash but not this.
-        The peak is stored as a P&L level (never below 0 = the budget itself unless /resetpeak re-based it), so a
-        budget change re-scales both sides and never trips the breaker by itself."""
+        drawdown equity = budget + bot_ledger_pnl(pos). Deposits, withdrawals, dollar moves and the user's own
+        buys change KIS cash and KIS averages but not this. The peak is stored as a P&L level (starts at 0 = the
+        budget itself; only /resetpeak sets it lower), so a budget change never trips the breaker by itself.
+        Never raises: an unreadable ledger or budget gives NaN, which the breaker treats as tripped (buys stop,
+        while the portfolio view -- and with it the forced stop-losses -- keeps working)."""
         if not self.is_real() or self.live is None:
             return None
+        nan = float("nan")
         if not (isinstance(budget, (int, float)) and math.isfinite(budget) and budget > 0):
-            raise ValueError(f"투입금 한도가 올바르지 않아 고점 대비 손실을 계산할 수 없음: {budget!r}")
-        pnl = sum(self.live.realized_pnls()) + sum((p.last_price - p.avg_price) * p.qty for p in pos.values())
-        if not math.isfinite(pnl):
-            raise ValueError("봇 손익이 숫자가 아님")
-        with self._sf() as s:
-            rec = get_kv(s, PEAK_PNL_KEY)
-            if rec == PEAK_RESET:
-                peak = pnl
-            elif isinstance(rec, (int, float)) and not isinstance(rec, bool) and math.isfinite(rec):
-                peak = max(float(rec), pnl)
-            else:  # none yet (or unreadable): the budget is the starting high-water mark
-                peak = max(0.0, pnl)
-            if rec != peak:
-                set_kv(s, PEAK_PNL_KEY, peak)
-                s.commit()
+            log.error(redact(f"drawdown: unusable budget {budget!r}"))
+            return nan, nan
+        try:
+            pnl = self.bot_ledger_pnl(pos)
+            with self._sf() as s:
+                rec = get_kv(s, PEAK_PNL_KEY)
+                if isinstance(rec, (int, float)) and not isinstance(rec, bool) and math.isfinite(rec):
+                    peak = max(float(rec), pnl)
+                else:  # none yet (or unreadable): the budget is the starting high-water mark
+                    peak = max(0.0, pnl)
+                if rec != peak:
+                    set_kv(s, PEAK_PNL_KEY, peak)
+                    s.commit()
+        except Exception as e:  # noqa: BLE001 - fail closed for buys, never break the view
+            log.error(redact(f"drawdown basis unreadable: {type(e).__name__}: {e}"))
+            return nan, nan
         return budget + pnl, budget + peak
 
-    def reset_peak(self) -> None:
-        """/resetpeak (PIN): the next check re-bases the drawdown peak at the current level."""
+    def reset_peak(self, pos: dict[str, PositionView], budget: float) -> tuple[float, float]:
+        """/resetpeak (PIN): fix the drawdown peak at the level verified NOW (Codex §7.8: never deferred to a
+        later check, which would absorb losses made in between). Returns (old peak, new peak) as money levels.
+        Raises ValueError when the level cannot be read or is not positive (re-basing there would switch the
+        breaker off)."""
         if not self.is_real():
-            self.paper.reset_peak()
-            return
+            return self.paper.reset_peak(pos, budget)
+        if not (isinstance(budget, (int, float)) and math.isfinite(budget) and budget > 0):
+            raise ValueError(f"투입금 한도가 올바르지 않음: {budget!r}")
+        pnl = self.bot_ledger_pnl(pos)
+        if not budget + pnl > 0:
+            raise ValueError(f"봇 자본이 0 이하 ({usd(budget + pnl)})")
         with self._sf() as s:
-            set_kv(s, PEAK_PNL_KEY, PEAK_RESET)
+            rec = get_kv(s, PEAK_PNL_KEY)
+            old = float(rec) if isinstance(rec, (int, float)) and not isinstance(rec, bool) else 0.0
+            set_kv(s, PEAK_PNL_KEY, pnl)
             s.commit()
+        return budget + old, budget + pnl
 
     def process_open_orders(self, now: datetime, allow_buys: bool = True) -> list[OrderResult]:
         if not self.is_real():

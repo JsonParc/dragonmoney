@@ -425,17 +425,28 @@ def resolve_order(deps, oid: int, action: str, now: datetime, qty: int | None = 
 
 
 # ------------------------------------------------------------------ /resetpeak
-def reset_peak(deps) -> str:
-    """/resetpeak (PIN): re-base the drawdown breaker's high-water mark at the current level (final review I1:
-    otherwise a tripped breaker re-pauses after every /resume). Real mode: the bot's own P&L; paper: paper
-    equity. Does not unpause and changes no order."""
+def reset_peak(deps, now: datetime) -> str:
+    """/resetpeak (PIN): fix the drawdown breaker's high-water mark at the level verified right now (final review
+    I1, Codex §7.8). Real mode: budget + the bot's ledger P&L; paper: paper equity. Unlike /resetloss (which only
+    repairs a broken record) this deliberately lowers a genuine loss reference, so it is PIN-gated, refused when
+    the level is unreadable or not positive, and logged. Does not unpause and changes no order."""
+    from stockbot.pipeline.context import PriceMarket, priced_positions
+    from stockbot.telegram.commands import last_session
+
     fn = getattr(deps.broker, "reset_peak", None)
     if not callable(fn):
         return "이 브로커는 고점 기록을 초기화할 수 없습니다."
-    fn()
-    log.warning("drawdown peak re-based by the user (/resetpeak)")
-    return ("고점 대비 손실 기준(고점)을 지웠습니다. 다음 점검 때 그 시점 금액을 새 고점으로 잡습니다.\n"
-            "실전 모드는 계좌 현금이 아니라 봇 자신의 손익(투입금 한도 + 실현·평가 손익) 기준입니다.\n"
+    try:
+        pos = priced_positions(deps, PriceMarket(deps.prices, last_session(now)))
+        old, new = fn(pos, deps.runtime().budget_usd)
+    except Exception as e:  # noqa: BLE001 - nothing changed
+        log.warning(redact(f"/resetpeak refused: {type(e).__name__}: {e}"))
+        return redact(f"고점 기준을 초기화하지 않았습니다: {e}\n"
+                      "실전 차단기는 그대로 신규 매수를 막습니다. 봇 체결 기록(/orders)과 투입금 한도를 확인하세요.")
+    log.warning(redact(f"drawdown peak re-based by the user (/resetpeak): {old!r} -> {new!r}"))
+    return (f"고점 대비 손실 기준(고점)을 {usd(old)} → {usd(new)} (지금 금액)으로 바꿨습니다.\n"
+            "실전 모드는 계좌 현금이 아니라 봇 자신의 돈(투입금 한도 + 봇 체결 기록의 손익) 기준입니다. "
+            "지금부터 다시 -20% 손실이 나면 또 멈춥니다.\n"
             "일시정지는 그대로입니다. 확인 후 /resume (PIN)")
 
 
