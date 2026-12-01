@@ -44,7 +44,6 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
         with session_factory() as s:
             runtime_cfg = load_runtime(s)
 
-    router = build_router(settings, runtime_cfg, session_factory)
     sources = [RssSource(load_feeds()), GoogleNewsSource(), SecEdgarSource()]
     if settings.finnhub_key:
         sources.append(FinnhubSource(settings.finnhub_key))
@@ -53,14 +52,20 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
     approvals = ApprovalQueue(session_factory)
     notifier = (TelegramNotifier(settings.telegram_token, settings.telegram_chat_ids)
                 if settings.telegram_token and settings.telegram_chat_ids else ConsoleNotifier())
-    if settings.live_config_errors:
-        notifier.send("⚠️ 실전 환경변수 형식 오류: " + ", ".join(settings.live_config_errors)
-                      + " — 실전 주문은 차단됩니다(손절 포함). 제어 화면은 유지합니다. Render에서 수정하세요.")
-    real_broker = build_live_broker(settings, session_factory, notifier)
 
     def runtime_fn():
         with session_factory() as s:
             return load_runtime(s)
+
+    # ONE cost guard for every LLM call, the cost display and the buy block (limits read fresh: PIN changes apply
+    # at once); its restore-detection watermark lives next to the database, outside it
+    budget = BudgetTracker(session_factory, runtime_cfg.cost, cfg_fn=lambda: runtime_fn().cost,
+                           watermark_path=settings.data_dir / "cost_watermark.json", notifier=notifier)
+    router = build_router(settings, runtime_cfg, session_factory, budget=budget)
+    if settings.live_config_errors:
+        notifier.send("⚠️ 실전 환경변수 형식 오류: " + ", ".join(settings.live_config_errors)
+                      + " — 실전 주문은 차단됩니다(손절 포함). 제어 화면은 유지합니다. Render에서 수정하세요.")
+    real_broker = build_live_broker(settings, session_factory, notifier)
 
     gate = LiveGate(settings, session_factory, runtime_fn, lambda: datetime.now(timezone.utc))
     broker = SwitchingBroker(paper, real_broker, gate, runtime_fn, settings, session_factory, notifier=notifier)
@@ -70,8 +75,9 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
         news=NewsStore(session_factory), news_sources=sources, scorer=get_scorer(),
         verifier=NewsVerifier(session_factory), engine=DebateEngine(DEFAULT_SEATS, router, runtime_cfg.debate),
         scoreboard=Scoreboard(session_factory, runtime_cfg.debate, seats), broker=broker,
-        executor=Executor(session_factory, broker, approvals, notifier), approvals=approvals, notifier=notifier,
-        health=Health(session_factory), budget=BudgetTracker(session_factory, runtime_cfg.cost),
+        executor=Executor(session_factory, broker, approvals, notifier,
+                          buy_block_fn=lambda: budget.buy_block_reason(datetime.now(timezone.utc))),
+        approvals=approvals, notifier=notifier, health=Health(session_factory), budget=budget,
         universe=[e.ticker for e in load_universe()], chart_dir=settings.data_dir / "charts", router=router,
         fundamentals=FundamentalsStore(session_factory, ([FinnhubFundamentals(settings.finnhub_key)]
                                                          if settings.finnhub_key else []) + [YFinanceFundamentals()]),

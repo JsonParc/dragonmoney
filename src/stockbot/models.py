@@ -91,6 +91,23 @@ class LLMSpend(Base):
     model: Mapped[str] = mapped_column(String)
     cost_usd: Mapped[float] = mapped_column(Float)
     at: Mapped[_dt] = mapped_column(DateTime)
+    # per-call ledger (cost control stage 1). Legacy rows (before it) are migrated once: settled, price 'legacy'.
+    call_id: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    state: Mapped[str | None] = mapped_column(String, nullable=True)   # reserved/settled/uncertain/released
+    seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    free_status: Mapped[str | None] = mapped_column(String, nullable=True)  # FREE_VERIFIED / PAID / UNKNOWN
+    price_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    krw_per_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reserved_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reserved_krw: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_krw: Mapped[float | None] = mapped_column(Float, nullable=True)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    kst_date: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    kst_month: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    settled_at: Mapped[_dt | None] = mapped_column(DateTime, nullable=True)
 
 
 class DebateRow(Base):

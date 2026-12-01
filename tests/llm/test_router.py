@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from llm_fakes import ScriptedClient
@@ -25,22 +25,24 @@ class V(BaseModel):
     v: int
 
 
+FREE_OK = {"fake": {"until": "2027-03-01T00:00:00+00:00", "evidence": "test"}}
+
+
 @pytest.fixture
 def budget(session_factory):
-    return BudgetTracker(session_factory, CostConfig())
+    """Real cost guard: the scripted 'fake' provider is verified free; seat 's' may use paid providers."""
+    return BudgetTracker(session_factory, CostConfig(free_verified=FREE_OK, paid_seats=["s"]))
 
 
 @pytest.fixture
 def budget_at_cap(budget):
-    budget.record(resp(10.0), NOW)
+    budget.record_krw(160_000, NOW)                                     # the monthly cap (KRW)
     return budget
 
 
 def free_budget():
-    class _B:
-        def allow(self, c, now): return True
-        def record(self, r, now): pass
-    return _B()
+    from llm_fakes import NullBudget
+    return NullBudget()
 
 
 def test_cache_hit(session_factory):
@@ -67,24 +69,25 @@ def test_router_falls_back_on_rate_limit(budget):
 
 
 def test_budget_blocks_paid_not_free(budget_at_cap):
-    paid = ScriptedClient(["p"], is_free=False)
+    paid = ScriptedClient(["p"], is_free=False, provider="openai", model="gpt-5-mini")
     free = ScriptedClient(["f"])
     assert LLMRouter({"s": [paid, free]}, budget_at_cap).complete("s", req(), NOW).text == "f"
     assert paid.calls == []
 
 
-def test_budget_state(budget):  # cap 10
-    budget.record(resp(8.5), NOW)
-    assert budget.state(NOW) == "alert"
-    budget.record(resp(2.0), NOW)
-    assert budget.state(NOW) == "capped"
+def test_budget_state(budget):  # KRW: monthly cap 160,000, alert at 80 %, daily cap 5,000
+    dec20 = NOW.replace(day=20)
+    budget.record_krw(130_000, NOW.replace(day=10))                   # 81 % of the month, another day
+    assert budget.state(dec20) == "alert"
+    budget.record_krw(5_000, dec20)
+    assert budget.state(dec20) == "capped"                             # today's cap reached
     assert budget.state(NOW.replace(year=2027, month=1)) == "ok"
 
 
 def test_router_records_spend(budget):
-    paid = ScriptedClient(["p"], is_free=False, cost=0.25)
-    LLMRouter({"s": [paid]}, budget).complete("s", req(), NOW)
-    assert budget.month_spend(NOW) == pytest.approx(0.25)
+    paid = ScriptedClient(["p"], is_free=False, provider="openai", model="gpt-5-mini")
+    LLMRouter({"s": [paid]}, budget).complete("s", req(), NOW)          # 10 in / 5 out tokens at list price
+    assert budget.month_spend(NOW) == pytest.approx((10 * 0.25 + 5 * 2.0) / 1_000_000)
 
 
 def test_complete_json_retries_once():

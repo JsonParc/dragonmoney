@@ -24,14 +24,22 @@ class CachedClient:
         self.provider, self.model = inner.provider, inner.model
         self.is_free, self.supports_image = inner.is_free, inner.supports_image
 
-    def complete(self, req: LLMRequest) -> LLMResponse:
+    def lookup(self, req: LLMRequest) -> LLMResponse | None:
+        """The cached answer, or None (the router asks first so a cache hit reserves no budget)."""
         key = cache_key(self.provider, self.model, req)
         with self._sf() as s:
             row = s.execute(select(LLMCall).where(LLMCall.cache_key == key)).scalar_one_or_none()
-            if row is not None:
-                return LLMResponse(text=row.response_text, provider=row.provider, model=row.model,
-                                   input_tokens=row.input_tokens, output_tokens=row.output_tokens,
-                                   cost_usd=0.0, cached=True)
+            if row is None:
+                return None
+            return LLMResponse(text=row.response_text, provider=row.provider, model=row.model,
+                               input_tokens=row.input_tokens, output_tokens=row.output_tokens,
+                               cost_usd=0.0, cached=True)
+
+    def complete(self, req: LLMRequest) -> LLMResponse:
+        hit = self.lookup(req)
+        if hit is not None:
+            return hit
+        key = cache_key(self.provider, self.model, req)
         resp = self.inner.complete(req)
         with self._sf() as s:
             if s.execute(select(LLMCall.id).where(LLMCall.cache_key == key)).first() is None:

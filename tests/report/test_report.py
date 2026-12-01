@@ -24,9 +24,7 @@ T = datetime(2024, 6, 4, 8, 30, tzinfo=timezone.utc)
 HEADERS = ["1. 전날 시장 요약", "2. 주요 뉴스와 영향", "3. 최근 동향", "4. 보유 종목 점검", "5. 오늘의 제안"]
 
 
-class _Free:
-    def allow(self, c, now): return True
-    def record(self, r, now): pass
+from llm_fakes import NullBudget as _Free  # noqa: E402
 
 
 def router_with(*responses):

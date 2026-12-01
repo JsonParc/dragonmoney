@@ -126,8 +126,21 @@ class DebateConfig(BaseModel):
 
 
 class CostConfig(BaseModel):
-    monthly_cap_usd: float = 10.0
+    """LLM cost control (plan 2026-12-01 §9, C27/C38). Limits are in KRW at a fixed calculation fx; every change
+    needs the PIN (web: not a 'safe change'; Telegram: /costlimit, /paidseat, /freeverify)."""
+    monthly_cap_usd: float = 10.0       # legacy (before KRW limits): kept so old stored settings still load
     alert_ratio: float = 0.8
+    krw_per_usd: float = 1500.0         # calculation fx, stored on every ledger row (never re-applied to old rows)
+    per_call_cap_krw: float = 500.0
+    daily_cap_krw: float = 5000.0       # KST day
+    monthly_cap_krw: float = 160000.0   # KST month
+    total_cap_krw: float = 1000000.0    # never resets; raised only with the PIN
+    free_daily_calls: int = 1500        # zero-cost (verified free) calls per KST day
+    # seats that may fall back to a paid provider (OpenAI, Anthropic) after every free one failed; default none
+    paid_seats: list[str] = Field(default_factory=list)
+    # provider family -> {"until": ISO time, "evidence": text}: free (cost 0) only while verified and not expired;
+    # otherwise a free-tier provider is priced at list price
+    free_verified: dict[str, dict] = Field(default_factory=dict)
 
 
 class ModeState(BaseModel):

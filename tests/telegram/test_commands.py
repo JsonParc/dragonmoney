@@ -13,9 +13,7 @@ from stockbot.telegram.commands import CommandService
 T = NOW + timedelta(hours=2)
 
 
-class _Free:
-    def allow(self, c, now): return True
-    def record(self, r, now): pass
+from llm_fakes import NullBudget as _Free  # noqa: E402
 
 
 @pytest.fixture

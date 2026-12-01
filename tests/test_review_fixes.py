@@ -131,9 +131,7 @@ def test_pin_never_forwarded():
     from llm_fakes import ScriptedClient
     from stockbot.llm.router import LLMRouter
 
-    class _Free:
-        def allow(self, c, now): return True
-        def record(self, r, now): pass
+    from llm_fakes import NullBudget as _Free
     d = make_deps()
     client = ScriptedClient(["answer"])
     d.router = LLMRouter({"reporter": [client]}, _Free())

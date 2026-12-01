@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 
-from stockbot.llm.base import LLMError, LLMRequest, LLMResponse, RateLimited
+from stockbot.llm.base import LLMError, LLMRequest, LLMResponse, LLMUncertain, RateLimited
 from stockbot.llm.pricing import cost
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -34,6 +34,8 @@ class OpenAICompatClient:
             )
         except openai.RateLimitError as e:
             raise RateLimited(str(e)) from e
+        except (openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError) as e:
+            raise LLMUncertain(str(e)) from e  # may have been processed and billed: counted at the reservation
         except openai.APIError as e:
             raise LLMError(str(e)) from e
         text = (r.choices[0].message.content or "") if r.choices else ""
@@ -69,14 +71,16 @@ class AnthropicClient:
                                                         "data": base64.standard_b64encode(req.image_png).decode()}})
         content.append({"type": "text", "text": req.user})
         try:
-            r = self._client.beta.messages.create(
-                model=self.model, max_tokens=16000, system=req.system,
+            r = self._client.beta.messages.create(  # the reserved max_tokens, never more (cost control)
+                model=self.model, max_tokens=req.max_tokens, system=req.system,
                 messages=[{"role": "user", "content": content}],
                 betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             )
         except anthropic.RateLimitError as e:
             raise RateLimited(str(e)) from e
-        except (anthropic.APIStatusError, anthropic.APIConnectionError) as e:
+        except (anthropic.APITimeoutError, anthropic.APIConnectionError, anthropic.InternalServerError) as e:
+            raise LLMUncertain(str(e)) from e  # may have been processed and billed: counted at the reservation
+        except anthropic.APIStatusError as e:
             raise LLMError(str(e)) from e
         if r.stop_reason == "refusal":
             raise LLMError("refusal")

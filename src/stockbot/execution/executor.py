@@ -31,12 +31,24 @@ class StageReport(BaseModel):
 
 
 class Executor:
-    def __init__(self, session_factory, broker: Broker, approvals: ApprovalQueue, notifier: Notifier):
+    def __init__(self, session_factory, broker: Broker, approvals: ApprovalQueue, notifier: Notifier,
+                 buy_block_fn=None):
         self._sf = session_factory
         self.broker = broker
         self.approvals = approvals
         self.notifier = notifier
         self._lock = threading.Lock()
+        # AI cost lock (C38): () -> reason or None, read fresh for every batch / order. A buy of any kind (new, add,
+        # rebuy, switch) is not sent while it returns a reason; sells and stop-losses are not affected.
+        self.buy_block_fn = buy_block_fn
+
+    def _cost_block(self) -> str | None:
+        if self.buy_block_fn is None:
+            return None
+        try:
+            return self.buy_block_fn()
+        except Exception:  # noqa: BLE001 - cannot tell: no buy (fail closed)
+            return "AI 비용 기록을 읽을 수 없어 매수 보류"
 
     def stage(self, intents: list[OrderIntent], mode: ModeState, rebuy_auto: bool,
               approval_expires_at: datetime) -> StageReport:
@@ -77,6 +89,7 @@ class Executor:
         with self._sf() as s:
             rows = s.execute(select(OrderRow).where(OrderRow.status == "staged")).scalars().all()
             ready, dead = [], []
+            cost = self._cost_block() if any(r.side == "buy" for r in rows) else None
             for r in rows:
                 if r.stage_expires_at is not None and naive_utc(now) > r.stage_expires_at:
                     # keep why it was held back (e.g. a live order waiting for the account sync)
@@ -87,6 +100,8 @@ class Executor:
                                                         else "긴급 정지 중이라 매도 취소 (강제 손절만 실행)")
                 elif r.side == "buy" and not allow_buys:
                     r.status, r.message = "cancelled", "정지 중이라 매수 취소"
+                elif r.side == "buy" and cost:
+                    r.status, r.message, r.guard_code = "cancelled", f"{cost} — 매수 취소", "COST_LOCK"
                 elif not r.needs_approval or status.get(r.id) == "approved":
                     ready.append(r)
                 elif status.get(r.id) in ("expired", "rejected"):
@@ -126,16 +141,22 @@ class Executor:
             if not allowed_while_halted(i) and self._halted_now():
                 out.append(self._hold_for_halt(i))
                 continue
+            if i.side == "buy":
+                cost = self._cost_block()
+                if cost:
+                    out.append(self._hold_for_halt(i, f"{cost} — 매수 취소", "COST_LOCK"))
+                    continue
             out.append(self.broker.place(i, now))
         return out
 
-    def _hold_for_halt(self, intent: OrderIntent) -> OrderResult:
+    def _hold_for_halt(self, intent: OrderIntent, msg: str | None = None, guard: str = "HALTED") -> OrderResult:
         """Never sent: the staged row is cancelled (compare-and-set; a row that already moved on is left alone)."""
-        msg = "긴급 정지 중이라 매수 취소" if intent.side == "buy" else "긴급 정지 중이라 매도 취소 (강제 손절만 실행)"
+        if msg is None:
+            msg = "긴급 정지 중이라 매수 취소" if intent.side == "buy" else "긴급 정지 중이라 매도 취소 (강제 손절만 실행)"
         with self._sf() as s:
             s.execute(update(OrderRow).where(OrderRow.idempotency_key == intent.idempotency_key,
                                              OrderRow.status == "staged")
-                      .values(status="cancelled", message=msg, guard_code="HALTED"))
+                      .values(status="cancelled", message=msg, guard_code=guard))
             s.commit()
             row = s.execute(select(OrderRow).where(OrderRow.idempotency_key == intent.idempotency_key)).scalar_one()
             status = row.status if row.status in ("filled", "open", "rejected", "expired", "cancelled") else "deferred"

@@ -68,3 +68,39 @@ def test_stage_is_idempotent(executor):
 def test_execute_now(executor):
     out = executor.execute_now([sell_i("A")], NOW)
     assert out[0].status == "filled"
+
+
+# ------------------------------------------------------------------ AI cost lock (C38): no new / add / rebuy buys
+@pytest.fixture
+def cost_locked(session_factory, queue, notifier):
+    broker = PaperBroker(session_factory, quotes(100.0, ts=OPEN), initial_cash=10_000)
+    broker.place(buy("A", 5, key="seed"), NOW)
+    return Executor(session_factory, broker, queue, notifier, buy_block_fn=lambda: "AI 비용 잠금: 하루 한도")
+
+
+def test_cost_lock_cancels_staged_buys_and_keeps_sells(cost_locked):
+    cost_locked.stage([sell_i("A"), buy_i("B"), add_i("C"), rebuy_i("A")], ModeState(automation="auto"), True,
+                      approval_expires_at=OPEN)
+    res = cost_locked.execute_ready(OPEN)
+    assert [(r.ticker, r.side, r.status) for r in res] == [("A", "sell", "filled")]   # only the sell went out
+    from sqlalchemy import select
+    from stockbot.models import OrderRow
+    with cost_locked._sf() as s:
+        buys = s.execute(select(OrderRow).where(OrderRow.side == "buy", OrderRow.idempotency_key != "seed")).scalars().all()
+    assert len(buys) == 3                                                   # new buy, add, rebuy
+    assert all(r.status == "cancelled" and r.guard_code == "COST_LOCK" and "AI 비용" in r.message for r in buys)
+
+
+def test_cost_lock_holds_an_immediate_buy_but_not_a_stop_loss(cost_locked):
+    out = cost_locked.execute_now([buy_i("B"), stop_i("A")], NOW)
+    by = {r.side: r for r in out}
+    assert by["sell"].status == "filled"
+    assert by["buy"].status == "cancelled" and "AI 비용" in by["buy"].message
+
+
+def test_unreadable_cost_lock_blocks_buys(session_factory, queue, notifier):
+    def boom():
+        raise RuntimeError("db gone")
+    broker = PaperBroker(session_factory, quotes(100.0, ts=OPEN), initial_cash=10_000)
+    ex = Executor(session_factory, broker, queue, notifier, buy_block_fn=boom)
+    assert ex.execute_now([buy_i("B")], NOW)[0].status == "cancelled"

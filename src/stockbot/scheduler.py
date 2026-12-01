@@ -132,11 +132,32 @@ def start_scheduler(deps, cycle, watcher):
     minutes = deps.runtime().news_poll_minutes
     sched.add_job(guarded("news_poll", lambda: watcher.poll(datetime.now(timezone.utc))), "interval",
                   minutes=minutes, id="news_poll", replace_existing=True, max_instances=1, coalesce=True)
+    _cost_startup(deps)
+    sched.add_job(guarded("cost_heartbeat", lambda: deps.budget.heartbeat(datetime.now(timezone.utc))), "interval",
+                  minutes=10, id="cost_heartbeat", replace_existing=True, max_instances=1, coalesce=True)
     sched.start()
     plan_today()
     sched.add_job(guarded("catch_up", lambda: catch_up(deps, cycle, datetime.now(timezone.utc))), "date",
                   run_date=datetime.now(KST) + timedelta(seconds=10), id="catch_up", replace_existing=True)
     return sched
+
+
+def _cost_startup(deps) -> None:
+    """Before any job: unfinished LLM calls become 'uncertain' and the cost ledger is compared with its record
+    outside the database (restore detection, plan §9.1). A failure here locks paid calls and new buys."""
+    budget = getattr(deps, "budget", None)
+    if not callable(getattr(budget, "startup_check", None)):
+        return
+    try:
+        budget.startup_check(datetime.now(timezone.utc))
+    except Exception as e:  # noqa: BLE001
+        log.exception("cost startup check failed")
+        try:
+            from stockbot.llm.budget import RECOVERY
+            budget.set_lock(RECOVERY, redact(f"시작 시 비용 점검 실패: {type(e).__name__}"))
+        finally:
+            deps.notifier.send(redact(f"⛔ AI 비용 시작 점검 실패: {type(e).__name__} — 유료 AI 호출과 신규 매수를 "
+                                      f"막았습니다. 확인 후 /costunlock recovery (PIN)"))
 
 
 def recover_post_close(cycle, now: datetime):

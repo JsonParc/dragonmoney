@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime
 from typing import Callable, TypeVar
@@ -9,17 +10,22 @@ from typing import Callable, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from stockbot.config import RuntimeConfig, Settings
-from stockbot.llm.base import AllProvidersFailed, LLMClient, LLMError, LLMHalted, LLMRequest, LLMResponse
+from stockbot.llm.base import (AllProvidersFailed, CostBlocked, LLMClient, LLMError, LLMHalted, LLMRequest,
+                               LLMResponse, LLMUncertain)
 from stockbot.llm.budget import BudgetTracker
 from stockbot.llm.cache import CachedClient
 from stockbot.llm.pricing import DEFAULT_MODELS, FREE_PROVIDERS, VISION_PROVIDERS
+from stockbot.secrets_filter import redact
 
 T = TypeVar("T", bound=BaseModel)
+log = logging.getLogger(__name__)
 
 SEAT_IDS = ["chart_trend", "chart_volume", "chart_candle", "chart_indicator", "news_news", "news_case", "news_macro",
             "news_fundamental", "referee", "reporter"]
 
-# Free-first chains per seat; providers within a team are mixed (spec §7.5). Paid providers go last.
+# Free-first chains per seat; providers within a team are mixed (spec §7.5). Paid providers (PAID_TAIL) are built
+# into every chain when their keys exist but used only for seats the user selected (CostConfig.paid_seats), and
+# only after every free provider failed (cost control, plan §9).
 DEFAULT_CHAINS: dict[str, list[str]] = {
     "chart_trend": ["gemini", "groq_vision", "groq"],
     "chart_volume": ["groq", "gemini_lite", "groq_alt"],
@@ -44,6 +50,19 @@ class LLMRouter:
         # /stop emergency halt here; a failing check counts as blocked (fail closed).
         self.blocked_fn = blocked_fn
 
+    def _paid_allowed(self, seat_id: str) -> bool:
+        try:
+            return seat_id in self.budget.config().paid_seats
+        except Exception:  # noqa: BLE001 - unreadable: no paid call (fail closed)
+            return False
+
+    def _ordered(self, seat_id: str) -> list[LLMClient]:
+        """Free providers first (in chain order), then paid ones only for a selected seat."""
+        chain = self.chains.get(seat_id, [])
+        frees = [c for c in chain if c.is_free]
+        paids = [c for c in chain if not c.is_free] if self._paid_allowed(seat_id) else []
+        return frees + paids
+
     def _blocked(self) -> bool:
         if self.blocked_fn is None:
             return False
@@ -56,19 +75,43 @@ class LLMRouter:
         if self._blocked():
             raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (AI 호출 안 함)")
         errors: list[str] = []
-        for client in self.chains.get(seat_id, []):
+        for attempt, client in enumerate(self._ordered(seat_id)):
             if self._blocked():  # again before every provider attempt: /stop may land mid-chain
                 raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (남은 AI 호출 중단)")
-            if not self.budget.allow(client, now):
-                errors.append(f"{client.provider}: budget")
-                continue
             r = req if (req.image_png is None or client.supports_image) else req.model_copy(update={"image_png": None})
+            lookup = getattr(client, "lookup", None)
+            hit = lookup(r) if callable(lookup) else None
+            if hit is not None:  # answered from the cache: nothing is sent, nothing reserved
+                return hit
+            try:  # every attempt reserves its own worst case before anything is sent
+                res = self.budget.reserve(seat_id, client, r, now, attempt)
+            except CostBlocked as e:
+                errors.append(f"{client.provider}: {e}")
+                continue
+            except Exception as e:  # noqa: BLE001 - the cost check itself failed: nothing is sent (fail closed)
+                log.error(redact(f"cost check failed for {seat_id}/{client.provider}: {type(e).__name__}: {e}"))
+                errors.append(f"{client.provider}: 비용 점검 실패 ({type(e).__name__})")
+                continue
             try:
                 resp = client.complete(r)
-            except LLMError as e:
+            except LLMUncertain as e:  # maybe billed: the reservation stays counted
+                self.budget.uncertain(res)
                 errors.append(f"{client.provider}: {type(e).__name__}")
                 continue
-            self.budget.record(resp, now)
+            except LLMError as e:  # definitely refused: nothing billed
+                self.budget.release(res)
+                errors.append(f"{client.provider}: {type(e).__name__}")
+                continue
+            except BaseException:  # unknown outcome (a bug, an interrupt): keep it counted
+                self.budget.uncertain(res)
+                raise
+            try:
+                if resp.cached:
+                    self.budget.release(res)
+                else:
+                    self.budget.settle(res, resp)
+            except Exception as e:  # noqa: BLE001 - the row stays 'reserved' (counted; 'uncertain' at restart)
+                log.error(redact(f"cost settle failed for {seat_id}/{client.provider}: {type(e).__name__}: {e}"))
             return resp
         raise AllProvidersFailed(f"seat {seat_id}: " + ("; ".join(errors) or "no providers"))
 
@@ -124,7 +167,8 @@ def _make_client(name: str, settings: Settings) -> LLMClient | None:
     return None
 
 
-def build_router(settings: Settings, runtime_cfg: RuntimeConfig, session_factory) -> LLMRouter:
+def build_router(settings: Settings, runtime_cfg: RuntimeConfig, session_factory,
+                 budget: BudgetTracker | None = None) -> LLMRouter:
     overrides = {a.seat_id: a.providers for a in runtime_cfg.seats}
     built: dict[str, LLMClient | None] = {}
     chains: dict[str, list[LLMClient]] = {}
@@ -146,4 +190,4 @@ def build_router(settings: Settings, runtime_cfg: RuntimeConfig, session_factory
         with session_factory() as s:
             return trading_halted(load_runtime(s))
 
-    return LLMRouter(chains, BudgetTracker(session_factory, runtime_cfg.cost), blocked_fn=halted)
+    return LLMRouter(chains, budget or BudgetTracker(session_factory, runtime_cfg.cost), blocked_fn=halted)

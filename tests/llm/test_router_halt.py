@@ -13,12 +13,7 @@ NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 REQ = LLMRequest(system="s", user="u")
 
 
-class _Free:
-    def allow(self, c, now):
-        return True
-
-    def record(self, r, now):
-        pass
+from llm_fakes import NullBudget as _Free  # noqa: E402
 
 
 class Flag:

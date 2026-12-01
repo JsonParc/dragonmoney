@@ -48,3 +48,12 @@ class AllProvidersFailed(LLMError):
 
 class LLMHalted(LLMError):
     """The /stop emergency halt is in force: no LLM call is made."""
+
+
+class LLMUncertain(LLMError):
+    """The request may have reached the provider but no usable answer came back (timeout, lost connection,
+    5xx): it may still be billed, so its reservation stays counted ('uncertain')."""
+
+
+class CostBlocked(LLMError):
+    """The cost guard refused the call before anything was sent (limits, locks, unknown price)."""

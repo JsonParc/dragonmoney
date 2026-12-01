@@ -20,9 +20,7 @@ def body(action, **kw):
     return json.dumps({"action": action, "confidence": 0.7, "rationale": f"because {action}", **kw})
 
 
-class _FreeBudget:
-    def allow(self, c, now): return True
-    def record(self, r, now): pass
+from llm_fakes import NullBudget as _FreeBudget  # noqa: E402
 
 
 class ScriptedRouter(LLMRouter):
