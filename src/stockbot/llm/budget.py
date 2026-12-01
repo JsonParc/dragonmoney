@@ -144,6 +144,9 @@ class BudgetTracker:
         self._wm = Path(watermark_path) if watermark_path is not None else None
         self.notifier = notifier
         self._lock = threading.Lock()
+        # the outside record is read, merged and replaced under this one lock, with the database read inside it, so
+        # a late writer can never put older values back (COST-R7)
+        self._wm_lock = threading.RLock()
         self._migrate()
 
     # ------------------------------------------------------------ config
@@ -450,6 +453,10 @@ class BudgetTracker:
         unless `force` (the unlock rewrites it from the corrected database)."""
         if self._wm is None:
             return
+        with self._wm_lock:
+            self._write_watermark_locked(heartbeat, force)
+
+    def _write_watermark_locked(self, heartbeat: datetime | None, force: bool) -> None:
         try:
             now = heartbeat or datetime.now(timezone.utc)
             with self._sf() as s:
@@ -474,9 +481,13 @@ class BudgetTracker:
                     "months": {m: v for m, v in sorted(months.items()) if m in keep_months},
                     "heartbeat_at": (hb or datetime.now(timezone.utc)).isoformat()}
             self._wm.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._wm.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, self._wm)
+            tmp = self._wm.with_name(f".{self._wm.name}.{uuid.uuid4().hex}.tmp")  # never shared between writers
+            try:
+                tmp.write_text(json.dumps(data), encoding="utf-8")
+                os.replace(tmp, self._wm)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
         except Exception as e:  # noqa: BLE001 - the next write tries again; startup compares what is there
             log.error(redact(f"cost watermark write failed: {type(e).__name__}: {e}"))
 
@@ -542,8 +553,8 @@ class BudgetTracker:
             except Exception:  # noqa: BLE001
                 paid_seats = []
             if paid_seats:  # nothing to confirm while no seat may use a paid provider
-                self._notify("🔒 재시작: 유료 AI 호출을 잠갔습니다 (서버 복원과 재시작을 구분할 수 없어서). /cost 와 "
-                             "제공사 콘솔 사용액을 확인한 뒤 /costunlock restart (PIN). 확인된 무료 AI·매매는 계속합니다.")
+                self._notify("🔒 재시작: 유료 AI 호출을 잠갔습니다 (서버 복원과 재시작을 구분할 수 없어서). "
+                             "확인된 무료 AI·매매는 계속합니다.\n콘솔 사용액이 /cost 와 같으면 /costunlock restart, 다르면 /costunlock recovery 오늘 이번달 누적 (콘솔 금액, PIN)")
         return problems
 
     def unlock_recovery(self, now: datetime, amounts: tuple[float, float, float] | None = None) -> tuple[bool, str]:

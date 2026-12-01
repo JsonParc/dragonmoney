@@ -62,6 +62,8 @@ def cost_text(deps, now: datetime) -> str:
              f"호출당 {won(cfg.per_call_cap_krw)} 이하 · 무료 호출 하루 {cfg.free_daily_calls}회"]
     if n:
         lines.append(f"진행 중·결과 불명 호출 {n}건 (최대 {won(amount)}으로 계산)")
+    if RESTART in locks or RECOVERY in locks:
+        lines.append("확인 방법: 콘솔 사용액이 /cost 와 같으면 /costunlock restart, 다르면 /costunlock recovery 오늘 이번달 누적 (콘솔 금액, PIN)")
     lines.append("잠금: " + "; ".join(str(v.get("reason") or LOCK_NAMES.get(k, k)) for k, v in locks.items())
                  if locks else "잠금 없음")
     lines.append("유료 AI: 꺼짐" if not cfg.paid_seats else
@@ -129,7 +131,10 @@ def cost_unlock(deps, parsed: tuple[str, tuple | None], now: datetime) -> str:
     kind, amounts = parsed
     with deps.session_factory() as s:
         stored = b._stored_locks(s)
-    if kind not in stored:
+    # recovery = put console amounts in (always allowed with amounts: they only raise the sums), or settle a
+    # recovery / restart confirmation from the outside record (COST-R6)
+    allowed = kind in stored or (kind == RECOVERY and (amounts is not None or RESTART in stored))
+    if not allowed:
         return f"{LOCK_NAMES.get(kind, kind)} 잠금이 걸려 있지 않습니다."
     if kind == RECOVERY:
         ok, msg = b.unlock_recovery(now, amounts)
@@ -140,8 +145,8 @@ def cost_unlock(deps, parsed: tuple[str, tuple | None], now: datetime) -> str:
         msg = f"{LOCK_NAMES.get(kind, kind)} 잠금을 해제했습니다."
         if kind == RESTART:
             sums = b.spend_krw(now)
-            msg += (f"\n봇 기록: 오늘 {won(sums['day'])} · 이번 달 {won(sums['month'])} · 누적 {won(sums['total'])} "
-                    f"— 제공사 콘솔 사용액과 크게 다르면 /costlock 후 /costunlock recovery 로 맞추세요.")
+            msg += (f"\n봇 기록: 오늘 {won(sums['day'])} · 이번 달 {won(sums['month'])} · 누적 {won(sums['total'])}. "
+                    f"나중에라도 콘솔 사용액이 더 크면 /costunlock recovery 오늘 이번달 누적 (PIN)으로 넣으세요.")
     log.warning(redact(f"cost lock {kind} lifted by the user"))
     left = b.locks(now)
     return msg + ("\n남은 잠금: " + "; ".join(str(v.get("reason")) for v in left.values()) if left else "")
