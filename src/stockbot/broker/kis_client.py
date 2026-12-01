@@ -92,6 +92,9 @@ class KisClient:
         self._pace_lock = threading.Lock()
         register_secret(app_key)
         register_secret(app_secret)
+        register_secret(account)
+        register_secret(self.cano)
+        register_secret(self.cano + self.acnt_prdt_cd)
 
     # ---- tr_id ----
     def tr(self, tr_id: str) -> str:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from urllib.parse import quote
 
 MIN_LEN = 8
 _lock = threading.Lock()
@@ -13,6 +14,7 @@ _SECRET_FIELDS = (
     "telegram_token", "gdrive_client_secret", "gdrive_refresh_token", "gemini_key", "groq_key",
     "openai_key", "anthropic_key", "finnhub_key", "web_password", "pin", "secret_key",
     "kis_mock_app_key", "kis_mock_app_secret", "kis_live_app_key", "kis_live_app_secret",
+    "kis_mock_account", "kis_live_account",
 )
 
 
@@ -21,6 +23,7 @@ def register_secret(value: str | None) -> None:
     if value and len(value) >= MIN_LEN:
         with _lock:
             _secrets.add(value)
+            _secrets.add(quote(value, safe=""))
 
 
 def secret_values(settings) -> list[str]:
@@ -29,6 +32,10 @@ def secret_values(settings) -> list[str]:
         v = getattr(settings, name, None)
         if isinstance(v, str) and len(v) >= MIN_LEN and v not in out:
             out.append(v)
+            if name.endswith("_account"):
+                digits = v.replace("-", "")
+                if len(digits) == 10 and digits.isdigit():
+                    out.extend((digits, digits[:8]))
     return out
 
 

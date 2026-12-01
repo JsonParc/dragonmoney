@@ -133,6 +133,8 @@ def set_halted(deps, reason: str = "사용자 긴급 정지") -> None:
     """/stop (no PIN, it only reduces activity): the persisted emergency halt. Also pauses buys (an existing
     pause reason is kept), so every buy check that knows only 'paused' refuses too. Cleared only by
     resume_trading (/resume, PIN)."""
+    from stockbot.halt_latch import engage
+    engage(deps.session_factory)
     cfg = deps.runtime()
     cfg.mode.halted, cfg.mode.halt_reason = True, reason
     if not cfg.mode.paused:
@@ -231,10 +233,13 @@ def resume_trading(deps) -> list[str]:
     live holdings/orders found by the latest sync (at their current quantities). Returns what was acknowledged."""
     from stockbot.broker.switching import acknowledge_unknown
 
-    cfg = deps.runtime()
-    cfg.mode.paused, cfg.mode.pause_reason = False, None
-    cfg.mode.halted, cfg.mode.halt_reason = False, None
-    deps.save_runtime(cfg)
+    from stockbot.halt_latch import resume
+    def clear():
+        cfg = deps.runtime()
+        cfg.mode.paused, cfg.mode.pause_reason = False, None
+        cfg.mode.halted, cfg.mode.halt_reason = False, None
+        deps.save_runtime(cfg)
+    resume(deps.session_factory, clear)
     return acknowledge_unknown(deps)
 
 
@@ -328,6 +333,11 @@ class CommandService:
 
     def _allowed(self, chat_id: int) -> bool:
         return chat_id in set(self.settings.telegram_chat_ids)
+
+    def latch_stop(self, chat_id: int) -> None:
+        if self._allowed(chat_id):
+            from stockbot.halt_latch import engage
+            engage(self.d.session_factory)
 
     # ------------------------------------------------------------- text
     def handle_text(self, chat_id: int, text: str, now: datetime) -> Reply | None:

@@ -120,6 +120,9 @@ def import_state(deps, data: dict[str, Any]) -> dict[str, int]:
     st = data.get("state") or {}
     counts: dict[str, int] = {}
     with deps.session_factory() as s:
+        if "debates" in st:
+            # Imported debate IDs replace local IDs; their old replay markers cannot be reused.
+            s.execute(delete(m.RuntimeSetting).where(m.RuntimeSetting.key.like("kv:debate_recorded:%")))
         for name, model in {**TABLES, **CACHE_TABLES}.items():
             if name not in st:
                 continue
@@ -133,6 +136,7 @@ def import_state(deps, data: dict[str, Any]) -> dict[str, int]:
         if "runtime" in st:
             cur = load_runtime(s)
             new = RuntimeConfig.model_validate(st["runtime"])
+            new._revision = cur._revision
             new.mode = cur.mode.model_copy(update={"paused": cur.mode.paused})  # never flip broker/auto via a file
             save_runtime(s, new)
         s.commit()

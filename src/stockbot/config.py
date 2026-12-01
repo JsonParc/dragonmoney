@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +13,34 @@ class Settings(BaseSettings):
     # an empty value (KEY= in .env, or a blank Render variable) counts as not set: optional values fall back to
     # their default (live switch off, hard limits missing -> live gate closed) instead of failing to parse
     model_config = SettingsConfigDict(env_prefix="STOCKBOT_", env_file=".env", extra="ignore", env_ignore_empty=True)
+    live_config_errors: list[str] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def quarantine_invalid_live_settings(cls, values):
+        """Keep authenticated controls available; invalid limits never become permissive defaults."""
+        import math
+        values = dict(values)
+        errors = []
+        for key in ("live_max_order_usd", "live_max_daily_buy_usd", "live_max_daily_loss_usd"):
+            value = values.get(key)
+            if value is None:
+                continue
+            try:
+                parsed = TypeAdapter(float).validate_python(value)
+                if isinstance(value, bool) or not math.isfinite(parsed) or parsed <= 0:
+                    raise ValueError()
+            except (ValueError, TypeError):
+                values[key] = None
+                errors.append("STOCKBOT_" + key.upper())
+        if "live_trading_enabled" in values:
+            try:
+                TypeAdapter(bool).validate_python(values["live_trading_enabled"])
+            except (ValueError, TypeError):
+                values["live_trading_enabled"] = False
+                errors.append("STOCKBOT_LIVE_TRADING_ENABLED")
+        values["live_config_errors"] = errors
+        return values
 
     db_url: str = "sqlite:///data/stockbot.db"
     data_dir: Path = Path("data")
@@ -134,6 +162,7 @@ class SeatAssignment(BaseModel):
 
 
 class RuntimeConfig(BaseModel):
+    _revision: int | None = PrivateAttr(default=None)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     debate: DebateConfig = Field(default_factory=DebateConfig)
     cost: CostConfig = Field(default_factory=CostConfig)

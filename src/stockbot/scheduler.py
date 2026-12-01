@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from stockbot.config import RuntimeConfig
+from stockbot.secrets_filter import redact
 from stockbot.market_calendar import KST, is_market_open, is_trading_day, next_trading_day, previous_trading_day, trading_session
 
 log = logging.getLogger(__name__)
@@ -95,10 +96,10 @@ def start_scheduler(deps, cycle, watcher):
                 deps.health.record(f"job:{name}", True, "ok", now)
             except Exception as e:
                 log.exception("job %s failed", name)
-                deps.health.record(f"job:{name}", False, str(e), now)
+                deps.health.record(f"job:{name}", False, redact(str(e)), now)
                 streak = deps.health.status().get(f"job:{name}", {}).get("fail_streak", 0)
                 if streak >= 3:
-                    deps.notifier.send(f"⚠️ 작업 '{name}'이 {streak}번 연속 실패했습니다: {e}")
+                    deps.notifier.send(redact(f"⚠️ 작업 '{name}'이 {streak}번 연속 실패했습니다: {e}"))
         return run
 
     handlers = {
@@ -118,6 +119,9 @@ def start_scheduler(deps, cycle, watcher):
                               id=f"{j.name}:{j.run_at.isoformat()}", replace_existing=True, misfire_grace_time=3600)
 
     sched.add_job(plan_today, "cron", hour=0, minute=5, id="plan_today", replace_existing=True)
+    sched.add_job(guarded("post_close_recovery", lambda: recover_post_close(cycle, datetime.now(timezone.utc))),
+                  "interval", minutes=5, id="post_close_recovery", replace_existing=True,
+                  max_instances=1, coalesce=True)
     if getattr(deps, "backup", None) is not None:
         # Sunday 04:00 KST: markets closed in both Seoul and New York
         sched.add_job(guarded("weekly_backup", lambda: deps.backup.weekly(datetime.now(timezone.utc))), "cron",
@@ -133,3 +137,14 @@ def start_scheduler(deps, cycle, watcher):
     sched.add_job(guarded("catch_up", lambda: catch_up(deps, cycle, datetime.now(timezone.utc))), "date",
                   run_date=datetime.now(KST) + timedelta(seconds=10), id="catch_up", replace_existing=True)
     return sched
+
+
+def recover_post_close(cycle, now: datetime):
+    """Retry the latest missed close independently of catch_up's account sync. Cycle bounds the attempts."""
+    today = now.astimezone(KST).date()
+    for k in range(7):
+        day = today - timedelta(days=k)
+        if is_trading_day(day) and trading_session(day).close_kst + timedelta(minutes=30) <= now:
+            if now < trading_session(next_trading_day(day)).open_kst and not cycle.done("post_close", day):
+                return cycle.post_close(day, now)
+            break

@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
 import threading
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 import httpx
+from stockbot.secrets_filter import redact
 
 log = logging.getLogger(__name__)
 API = "https://api.telegram.org/bot{token}/{method}"
@@ -30,7 +33,7 @@ class TelegramNotifier:
 
     def send_to(self, chat_id: int, text: str, buttons: list[tuple[str, str]] | None = None) -> bool:
         """True only when Telegram confirmed the message ({"ok": true}). Never raises."""
-        payload = {"chat_id": chat_id, "text": text[:4096]}
+        payload = {"chat_id": chat_id, "text": redact(text)[:4096]}
         kb = _keyboard(buttons)
         if kb:
             payload["reply_markup"] = kb
@@ -40,7 +43,7 @@ class TelegramNotifier:
             log.warning("telegram send failed: %s", type(e).__name__)
             return False
         if not (isinstance(resp, dict) and resp.get("ok") is True):
-            log.warning("telegram send not confirmed: %s", resp.get("description") if isinstance(resp, dict) else "")
+            log.warning("telegram send not confirmed")
             return False
         return True
 
@@ -98,6 +101,39 @@ class KVOffsetStore:
             set_kv(s, "telegram_offset", offset)
             s.commit()
 
+    def last_received(self):
+        from stockbot.settings_store import get_kv
+        with self._sf() as s:
+            value = get_kv(s, "telegram_last_received")
+        return datetime.fromisoformat(value) if value else None
+
+    def claim(self, identity: str, now: datetime) -> str:
+        """Persist BEFORE side effects. No message text or PIN is stored. Duplicate claims never execute twice."""
+        from sqlalchemy.exc import IntegrityError
+        from stockbot.models import RuntimeSetting
+        key = "tg_receipt:" + identity
+        with self._sf() as s:
+            row = s.get(RuntimeSetting, key)
+            if row is not None:
+                return row.value["state"]
+            s.add(RuntimeSetting(key=key, value={"state": "started", "at": now.isoformat()}))
+            try:
+                s.commit()
+                return "new"
+            except IntegrityError:
+                s.rollback()
+                return s.get(RuntimeSetting, key).value["state"]
+
+    def finish(self, identity: str, offset: int, now: datetime) -> None:
+        from stockbot.models import RuntimeSetting
+        from stockbot.settings_store import set_kv
+        with self._sf() as s:
+            row = s.get(RuntimeSetting, "tg_receipt:" + identity)
+            row.value = {"state": "done", "at": now.isoformat()}
+            set_kv(s, "telegram_offset", offset)
+            set_kv(s, "telegram_last_received", now.isoformat())
+            s.commit()
+
 
 SEEN_MAX = 1000  # update ids remembered in memory (on top of the persisted offset)
 
@@ -110,63 +146,93 @@ class TelegramPoller:
     handled are a new sequence (Telegram restarts ids randomly after a week of silence) and are handled."""
 
     def __init__(self, token: str, service, client: httpx.Client | None = None, poll_timeout: int = 25,
-                 offset_store=None):
+                 offset_store=None, now_fn=None):
         self.notifier = TelegramNotifier(token, [], client)
         self.service = service
         self.offset_store = offset_store  # object with load() -> int and save(int); survives restarts
         self.offset = offset_store.load() if offset_store else 0
         self.poll_timeout = poll_timeout
         self._stop = threading.Event()
-        self._seen: deque[int] = deque()
-        self._seen_set: set[int] = set()
+        self._seen: deque[str] = deque()
+        self._seen_set: set[str] = set()
+        self._now = now_fn or (lambda: datetime.now(timezone.utc))
+        self._last_received = (offset_store.last_received() if hasattr(offset_store, "last_received") else None)
 
-    def _remember(self, update_id: int) -> None:
+    def _remember(self, update_id: str) -> None:
         self._seen.append(update_id)
         self._seen_set.add(update_id)
         while len(self._seen) > SEEN_MAX:
             self._seen_set.discard(self._seen.popleft())
 
     def poll_once(self) -> int:
-        resp = self.notifier._call("getUpdates", {"offset": self.offset, "timeout": self.poll_timeout,
-                                                  "allowed_updates": ["message", "callback_query"]})
+        now = self._now()
+        payload = {"timeout": self.poll_timeout, "allowed_updates": ["message", "callback_query"]}
+        # After silence/startup do not send an old high offset which could confirm unseen lower IDs.
+        # Durable receipts, not a numerical high-water mark, suppress replay after an offset-free fetch.
+        if self._last_received is not None and now - self._last_received < timedelta(days=6):
+            payload["offset"] = self.offset
+        resp = self.notifier._call("getUpdates", payload)
         updates = resp.get("result", []) if isinstance(resp, dict) else []
-        now = datetime.now(timezone.utc)
         for u in updates:
             uid = u.get("update_id") if isinstance(u, dict) else None
             if not isinstance(uid, int) or isinstance(uid, bool):
                 log.warning("telegram update without a valid update_id dropped")
                 continue
-            if uid in self._seen_set:  # the only duplicate test: ids are not monotonic forever (see below)
-                self.offset = max(self.offset, uid + 1)
-                if self.offset_store:
-                    self.offset_store.save(self.offset)
-                log.info("telegram update %s already handled; dropped", uid)
-                continue
-            if uid < self.offset:
-                # Telegram picks a random next update_id after a week or more without updates. A lower id we
-                # never handled is a new sequence: handle it and continue from it (never drop a /stop).
-                log.warning("telegram update_id went back (%s < offset %s): new sequence, offset reset", uid,
-                            self.offset)
-            self.offset = uid + 1
-            if self.offset_store:
-                self.offset_store.save(self.offset)
-            self._remember(uid)
+            identity = hashlib.sha256(json.dumps(u, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+            message = u.get("message", {})
+            callback = u.get("callback_query", {})
+            chat = (message.get("chat", {}).get("id") if message else
+                    callback.get("message", {}).get("chat", {}).get("id", callback.get("from", {}).get("id")))
+            is_stop = message.get("text", "").strip().split(" ")[0].split("@")[0].lower() == "/stop"
+            durable = hasattr(self.offset_store, "claim")
+            reply = None
             try:
-                if "message" in u:
+                state = self.offset_store.claim(identity, now) if durable else "new"
+                if identity in self._seen_set or state == "done":
+                    pass
+                elif state == "started" and not is_stop:
+                    # The previous process may have sent an order before losing its DB acknowledgement.
+                    # Never blindly replay money actions. Re-authentication + /orders is the recovery path.
+                    from stockbot.telegram.commands import Reply
+                    reply = Reply("⚠️ 이전 명령의 완료 여부를 확인하지 못했습니다. 중복 실행하지 않습니다. "
+                                  "/status·/orders로 확인하고 필요하면 명령과 PIN 확인을 다시 진행하세요.")
+                elif "message" in u:
                     m = u["message"]
                     chat = m["chat"]["id"]
                     reply = self.service.handle_text(chat, m.get("text", ""), now)
                 elif "callback_query" in u:
                     cq = u["callback_query"]
                     chat = cq["message"]["chat"]["id"] if cq.get("message") else cq["from"]["id"]
-                    self.notifier._call("answerCallbackQuery", {"callback_query_id": cq["id"]})
                     reply = self.service.handle_callback(chat, cq.get("data", ""), now)
+                    try:
+                        self.notifier._call("answerCallbackQuery", {"callback_query_id": cq["id"]})
+                    except Exception:
+                        log.warning("telegram callback acknowledgement failed")
                 else:
-                    continue
-            except Exception as e:  # never let one update kill the loop
-                log.exception("telegram handler failed")
-                reply = None
-                chat = None
+                    pass
+                self._remember(identity)
+                if durable:
+                    self.offset_store.finish(identity, uid + 1, now)
+                elif self.offset_store:
+                    self.offset_store.save(uid + 1)
+                # Never advance the in-memory acknowledgement before durable completion.
+                self.offset, self._last_received = uid + 1, now
+            except Exception as e:
+                if is_stop:
+                    # A DB error may have occurred before the command handler was reached.
+                    latch = getattr(self.service, "latch_stop", None)
+                    if callable(latch):
+                        try:
+                            latch(chat)
+                        except Exception:
+                            log.error("emergency stop marker could not be persisted; memory latch remains")
+                    self._seen_set.discard(identity)  # retry the idempotent stop until it is persisted
+                log.error("telegram command not acknowledged: %s", type(e).__name__)
+                if chat is not None:
+                    self.notifier.send_to(chat, "⚠️ 명령 저장/처리가 완료되지 않았습니다. 수신 확인을 보류합니다. "
+                                         "긴급 정지 요청은 현재 프로세스에서 차단하며 복구 후 다시 저장합니다."
+                                         if is_stop else "⚠️ 명령 처리 확인 실패. 중복 실행을 방지하므로 /orders로 확인하세요.")
+                break  # don't acknowledge this failed update by fetching with a later offset
             if reply is not None and chat is not None:
                 self.notifier.send_to(chat, reply.text, reply.buttons)
         return len(updates)

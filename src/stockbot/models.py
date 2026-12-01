@@ -16,6 +16,7 @@ class RuntimeSetting(Base):
     __tablename__ = "runtime_settings"
     key: Mapped[str] = mapped_column(String, primary_key=True)
     value: Mapped[dict] = mapped_column(JSON)
+    revision: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class Bar(Base):

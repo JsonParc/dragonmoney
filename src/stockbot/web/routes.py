@@ -160,7 +160,12 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
             new = RuntimeConfig.model_validate(merged)
         except Exception as e:
             raise HTTPException(422, f"잘못된 설정값: {e}")
-        deps.save_runtime(new)
+        new._revision = cur._revision
+        from stockbot.settings_store import RuntimeConflict
+        try:
+            deps.save_runtime(new)
+        except RuntimeConflict as e:
+            raise HTTPException(409, str(e))
         if resuming:  # same as Telegram /resume: also acknowledges the live account's foreign items
             resume_trading(deps)
         return {"ok": True, "runtime": deps.runtime().model_dump(mode="json")}

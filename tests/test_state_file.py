@@ -17,7 +17,16 @@ def trained():
     d = make_deps()
     DailyCycle(d).post_close(SESSION, NOW)
     cfg = d.runtime(); cfg.risk.stop_loss_pct = -0.11; cfg.rules_paper.allow_etf = True; d.save_runtime(cfg)
-    d.scoreboard.record_debate(1, _deadlock(d), 100)  # invalid seat -> changes seat weights
+    # A distinct debate changes weights; replaying an existing debate is now idempotent.
+    from stockbot.models import DebateRow
+    result = _deadlock(d)
+    with d.session_factory() as s:
+        row = DebateRow(ticker=result.ticker, as_of=SESSION, kind="regular", deadlock=True,
+                        result_json=result.model_dump(mode="json"), created_at=NOW)
+        s.add(row)
+        s.commit()
+        debate_id = row.id
+    d.scoreboard.record_debate(debate_id, result, 100)
     return d
 
 

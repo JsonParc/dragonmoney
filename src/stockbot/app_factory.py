@@ -53,6 +53,9 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
     approvals = ApprovalQueue(session_factory)
     notifier = (TelegramNotifier(settings.telegram_token, settings.telegram_chat_ids)
                 if settings.telegram_token and settings.telegram_chat_ids else ConsoleNotifier())
+    if settings.live_config_errors:
+        notifier.send("⚠️ 실전 환경변수 형식 오류: " + ", ".join(settings.live_config_errors)
+                      + " — 실전 주문은 차단됩니다(손절 포함). 제어 화면은 유지합니다. Render에서 수정하세요.")
     real_broker = build_live_broker(settings, session_factory, notifier)
 
     def runtime_fn():

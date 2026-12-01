@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import date, datetime, timedelta
 
 from pydantic import BaseModel
 
 from stockbot.config import trading_halted
 from stockbot.data.prices import MACRO_TICKERS, SECTOR_ETFS
-from stockbot.debate.engine import save_result
+from stockbot.debate.engine import save_result, DebateResult
 from stockbot.market_calendar import next_trading_day, trading_session
 from stockbot.pipeline.context import PriceMarket, build_context, portfolio_view, relevant_clusters
 from stockbot.pipeline.news_watch import ingest_news
@@ -38,12 +39,26 @@ class CycleReport(BaseModel):
 
 def run_debate(deps, ticker: str, as_of: date, kind: str, pf, mkt, cfg, news_as_of: datetime | None = None):
     """Debate one ticker, persist it, and return (debate_id, intents)."""
-    ctx = build_context(deps, ticker, as_of, kind, pf.positions.get(ticker), news_as_of)
-    result = deps.engine.run(ctx, deps.scoreboard.weights())
-    with deps.session_factory() as s:
-        did = save_result(s, result)
-        s.commit()
-    dec = deps.scoreboard.record_debate(did, result, ref_price=ctx.last_price)
+    from sqlalchemy import select
+    from stockbot.models import DebateRow
+    existing = None
+    if kind == "regular":
+        with deps.session_factory() as s:
+            existing = s.execute(select(DebateRow).where(DebateRow.ticker == ticker,
+                DebateRow.as_of == as_of, DebateRow.kind == kind).order_by(DebateRow.id)).scalars().first()
+    if existing is not None:
+        did = existing.id
+        result = DebateResult.model_validate(existing.result_json)
+        ref_price = result.meta.get("entry_ref_price") or mkt.last_price(ticker)
+    else:
+        ctx = build_context(deps, ticker, as_of, kind, pf.positions.get(ticker), news_as_of)
+        result = deps.engine.run(ctx, deps.scoreboard.weights())
+        ref_price = ctx.last_price
+        result.meta["entry_ref_price"] = ref_price
+        with deps.session_factory() as s:
+            did = save_result(s, result)
+            s.commit()
+    dec = deps.scoreboard.record_debate(did, result, ref_price=ref_price)
     intents = decision_to_intents(result, dec, pf, mkt, cfg.budget_usd, cfg.risk, as_of) if dec else []
     return did, result, intents
 
@@ -68,6 +83,7 @@ def cap_daily_buys(intents, mkt, cfg):
 class DailyCycle:
     def __init__(self, deps):
         self.d = deps
+        self._post_lock = deps.__dict__.setdefault("_post_close_lock", threading.Lock())
 
     def _refresh(self, session_date: date, now: datetime, held: list[str]) -> None:
         from stockbot.data.universe import load_etfs
@@ -192,6 +208,31 @@ class DailyCycle:
         return fn(now) if callable(fn) else []
 
     def post_close(self, session_date: date, now: datetime) -> CycleReport:
+        """At most four attempts per session, persisted across restarts. Retry only before next open."""
+        with self._post_lock:
+            if self.done("post_close", session_date):
+                return CycleReport(notes=["이미 완료된 장 마감 작업"])
+            if now >= trading_session(next_trading_day(session_date)).open_kst:
+                return CycleReport(notes=["다음 장이 시작되어 오래된 장 마감 판단을 재실행하지 않음"])
+            key = f"post_close_attempt:{session_date}"
+            with self.d.session_factory() as s:
+                attempt = get_kv(s, key, {})
+                count = attempt.get("count", 0)
+                last = datetime.fromisoformat(attempt["at"]) if attempt.get("at") else None
+                if count >= 4 or (last is not None and now - last < timedelta(minutes=5)):
+                    return CycleReport(notes=["장 마감 재시도 대기 또는 횟수 한도 도달"])
+                set_kv(s, key, {"count": count + 1, "at": now.isoformat()})
+                s.commit()
+            try:
+                return self._post_close(session_date, now)
+            except Exception as e:
+                self._notices(lambda: self.d.notifier.send(redact(
+                    f"⚠️ 장 마감 작업 실패 ({session_date}, {count + 1}/4): {type(e).__name__}: {e}. "
+                    + ("5분 이후 다음 장 시작 전까지 재시도합니다." if count < 3 else
+                       "자동 재시도 한도 도달. 손절 판단 완료 여부와 계좌를 직접 확인하세요."))))
+                raise
+
+    def _post_close(self, session_date: date, now: datetime) -> CycleReport:
         d, rep = self.d, CycleReport()
         live = self._live()
         if live is not None:  # finalise the session's live orders (day orders) before planning the next one

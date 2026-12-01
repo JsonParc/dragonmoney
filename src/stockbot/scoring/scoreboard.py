@@ -106,6 +106,17 @@ class Scoreboard:
         # control group, free: the same final opinions counted with equal weights (do learned weights help?)
         equal, _ = direction_vote(result.rounds[-1], {}) if final_dirs else (None, None)
         with self._sf() as s:
+            from stockbot.settings_store import get_kv, set_kv
+            key = f"debate_recorded:{debate_id}"
+            recorded = get_kv(s, key)
+            if recorded is not None:
+                return recorded.get("decision_id")
+            # Older rows have no marker. Their grades/decisions are already committed together.
+            old_decision = s.execute(select(DecisionRow).where(DecisionRow.debate_id == debate_id)).scalars().first()
+            old_grade = s.execute(select(DebateGradeRow).where(DebateGradeRow.debate_id == debate_id)).scalars().first()
+            old_score = s.execute(select(ScoreEvent).where(ScoreEvent.debate_id == debate_id)).scalars().first()
+            if old_decision is not None or old_grade is not None or old_score is not None:
+                return old_decision.id if old_decision else None
             self._apply(s, debate_id, deltas)
             if final_dirs:
                 s.add(DebateGradeRow(debate_id=debate_id, ticker=result.ticker, as_of=result.as_of, ref_price=ref_price,
@@ -126,6 +137,7 @@ class Scoreboard:
                 s.add(row)
                 s.flush()
                 decision_id = row.id
+            set_kv(s, key, {"decision_id": decision_id})
             s.commit()
         return decision_id
 
