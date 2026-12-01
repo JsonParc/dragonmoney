@@ -172,13 +172,24 @@ def test_resume_acknowledges_current_unknown_holdings(svc, deps):
     from stockbot.settings_store import set_kv
 
     with deps.session_factory() as s:
-        set_kv(s, "kis_unknown_current", ["TSLA"])
+        set_kv(s, "kis_unknown_current", {"TSLA": 5})
         s.commit()
     svc.handle_text(111, "/stop", T)
     svc.handle_text(111, "/resume", T)
-    assert "TSLA" in svc.handle_text(111, "1234", T).text
+    assert "TSLA×5" in svc.handle_text(111, "1234", T).text
     assert not mode(deps).paused
-    assert _kv(deps, "kis_ack_unknown") == ["TSLA"]
+    assert _kv(deps, "kis_ack_unknown") == {"TSLA": 5}
+
+
+def test_mode_paper_is_never_refused(deps):
+    svc = _live_ready(deps, enabled=False)
+    cfg = deps.runtime()
+    cfg.mode.broker = "real"
+    deps.save_runtime(cfg)
+    deps.real_broker = None
+    svc.handle_text(111, "/mode paper", T)
+    assert "모의" in svc.handle_text(111, "1234", T).text
+    assert mode(deps).broker == "paper"
 
 
 def test_liquidate_needs_pin_and_confirm(svc, deps):

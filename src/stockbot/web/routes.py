@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from stockbot.config import RuntimeConfig
 from stockbot.state_file import export_state, import_state
-from stockbot.telegram.commands import decide_approval, pin_guard, set_broker_mode
+from stockbot.telegram.commands import decide_approval, pin_guard, resume_trading, set_broker_mode
 from stockbot.web import views
 from stockbot.web.auth import COOKIE, MAX_AGE, Auth, is_https
 
@@ -138,10 +138,11 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
             if res != "ok":
                 raise HTTPException(403, "이 변경에는 PIN이 필요합니다.")
         if mode.get("broker") and mode["broker"] != cur.mode.broker:
-            ok, msg = set_broker_mode(deps, mode["broker"])
+            ok, msg = set_broker_mode(deps, mode["broker"], now_fn())
             if not ok:
                 raise HTTPException(409, msg)
             cur = deps.runtime()
+        resuming = cur.mode.paused and mode.get("paused") is False
         merged = _deep_merge(cur.model_dump(mode="json"), body)
         if merged.get("mode", {}).get("paused") is False:
             merged["mode"]["pause_reason"] = None
@@ -150,6 +151,8 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
         except Exception as e:
             raise HTTPException(422, f"잘못된 설정값: {e}")
         deps.save_runtime(new)
-        return {"ok": True, "runtime": new.model_dump(mode="json")}
+        if resuming:  # same as Telegram /resume: acknowledge the live account's foreign items
+            resume_trading(deps)
+        return {"ok": True, "runtime": deps.runtime().model_dump(mode="json")}
 
     return r

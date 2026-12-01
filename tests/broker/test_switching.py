@@ -265,7 +265,7 @@ def test_mislabeled_side_never_skips_buy_checks():
 
 def test_sell_of_a_holding_the_bot_does_not_own_refused():
     d, sw, fake = build(holdings=[("TSLA", 5, "200.0", "50.00")])
-    kv(d, "kis_ack_unknown", ["TSLA"])
+    kv(d, "kis_ack_unknown", {"TSLA": 5})
     sw.sync(NOW)
     res = sw.place(sell(ticker="TSLA", qty=1), NOW)
     assert res.status == "rejected" and posts(fake) == []
@@ -275,7 +275,7 @@ def test_second_sell_never_reaches_acknowledged_user_shares():
     # bot owns 3 AAPL, the user 2 more (acknowledged): an open sell of 3 leaves nothing more for the bot
     d, sw, fake = build(holdings=[("AAPL", 5, "50.0", "50.00")])
     add_bot_buy(d, "AAPL", qty=3, price=50.0)
-    kv(d, "kis_ack_unknown", ["AAPL"])
+    kv(d, "kis_ack_unknown", {"AAPL": 2})
     sw.sync(NOW)
     assert not d.runtime().mode.paused
     assert sw.place(sell("s1", qty=3), NOW).status == "open"
@@ -337,10 +337,12 @@ def test_success_resets_the_error_count():
 def test_restart_with_real_mode_does_not_trade_before_sync():
     d, sw, fake = build()
     res = sw.place(buy("b1"), NOW)                            # fresh process, real mode, not synced yet
-    assert res.status == "rejected" and res.guard == "LIVE_LOCKED" and "동기화" in res.message
+    assert res.status == "deferred" and res.guard == "LIVE_LOCKED" and "동기화" in res.message
     assert posts(fake) == []
+    with d.session_factory() as s:                            # kept for a later run, not thrown away
+        assert s.execute(select(OrderRow.status).where(OrderRow.idempotency_key == "b1")).scalar_one() == "staged"
     assert sw.sync(NOW) is True
-    assert sw.place(buy("b2"), NOW).status == "open"
+    assert sw.place(buy("b1"), NOW).status == "open"
     assert len(posts(fake)) == 1
 
 
@@ -424,7 +426,7 @@ def test_manual_holdings_hidden_and_alerted():
     svc.handle_text(111, "/resume", NOW)
     svc.handle_text(111, "1234", NOW)
     assert not d.runtime().mode.paused
-    assert read_kv(d, "kis_ack_unknown") == ["TSLA"]
+    assert read_kv(d, "kis_ack_unknown") == {"TSLA": 5}
     sw.sync(NOW + timedelta(minutes=2))
     assert not d.runtime().mode.paused
     assert set(sw.positions()) == {"AAPL"}                    # still untouched
@@ -478,7 +480,7 @@ def test_second_instance_cannot_trade_live():
     second = new_instance(d, fake, d.kis_clock)
     assert first.sync(NOW) is True
     res = second.place(buy("b1"), NOW)
-    assert res.status == "rejected" and res.guard == "LIVE_LOCKED"
+    assert res.status == "deferred" and res.guard == "LIVE_LOCKED"
     assert second.sync(NOW + timedelta(minutes=1)) is False   # the lease is held and fresh
     res = second.place(buy("b2"), NOW + timedelta(minutes=1))
     assert res.guard == "LIVE_LOCKED" and "다른 인스턴스가 실전 주문 중" in res.message
@@ -531,6 +533,175 @@ def test_refusal_never_touches_an_order_already_sent():
     assert res.status == "open"
     with d.session_factory() as s:
         assert s.execute(select(OrderRow.status)).scalar_one() == "open"
+
+
+# ------------------------------------------------------------------ fix round 1
+def auto_mode(d):
+    return d.runtime().mode.model_copy(update={"automation": "auto"})
+
+
+def test_real_paper_real_round_trip_never_reuses_old_sync():
+    from stockbot.telegram.commands import set_broker_mode
+
+    d, sw, fake = build()
+    assert sw.sync(NOW) is True
+    ok, _ = set_broker_mode(d, "paper", NOW)
+    assert ok and not sw.synced                                # the gate closes on every mode change
+    FrozenDT.value = NOW + timedelta(minutes=1)
+    d.executor.stage([buy("paperbuy")], auto_mode(d), True, NOW)  # a paper-sized order, staged in paper
+    set_mode(d, "real")                                       # back to real without a new switch time
+    res = sw.place(buy("paperbuy"), NOW + timedelta(minutes=2))
+    assert res.status == "deferred" and res.guard == "LIVE_LOCKED" and posts(fake) == []
+    set_mode(d, "paper")
+    ok, _ = set_broker_mode(d, "real", NOW + timedelta(minutes=3))  # new live_since first, then a fresh sync
+    assert ok and sw.synced
+    res = sw.place(buy("paperbuy"), NOW + timedelta(minutes=4))
+    assert res.status == "rejected" and "실전 전환 전에 만든 주문" in res.message
+    assert posts(fake) == []
+
+
+def test_sync_only_counts_for_its_live_since():
+    d, sw, fake = build()
+    sw.sync(NOW)
+    kv(d, "live_since", (NOW - timedelta(minutes=1)).isoformat())  # switched again (e.g. by another process)
+    res = sw.place(buy(), NOW)
+    assert res.status == "deferred" and "재전환" in res.message and posts(fake) == []
+    sw.sync(NOW)
+    assert sw.place(buy(), NOW).status == "open"
+
+
+def test_mode_paper_keeps_reconciling_live_orders():
+    from stockbot.telegram.commands import set_broker_mode
+
+    d, sw, fake = build(holdings=[("MSFT", 2, "50.0", "50.00")])
+    add_bot_buy(d, "MSFT", qty=2, price=50.0)
+    sw.sync(NOW)
+    assert sw.place(buy("live1"), NOW).status == "open"
+    ok, msg = set_broker_mode(d, "paper", NOW)
+    assert ok and "MSFT × 2주" in msg and "손절" in msg and "1건" in msg
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000123", ord_qty=1, filled=1, price="50.20")]))
+    d.clock.now = NOW + timedelta(minutes=5)
+    res = DailyCycle(d).at_open(SESSION, NOW + timedelta(minutes=5))
+    assert ("filled", "AAPL") in [(r.status, r.ticker) for r in res]
+    with d.session_factory() as s:
+        row = s.execute(select(OrderRow).where(OrderRow.idempotency_key == "live1")).scalar_one()
+        assert row.status == "filled" and row.fill_qty == 1
+    assert len(posts(fake)) == 1                              # no new live order of any kind
+
+
+def test_paper_mode_post_close_finalises_live_orders():
+    after = SESS.close_kst + timedelta(minutes=30)
+    d, sw, fake = build(mode="paper", now=after)
+    with d.session_factory() as s:
+        s.add(OrderRow(idempotency_key="o1", ticker="AAPL", side="buy", qty=2, kind="new_buy", limit_price=50.25,
+                       status="open", created_at=NOW.replace(tzinfo=None), broker="kis_live",
+                       message="ODNO=0000321;ODT=20261202"))
+        s.commit()
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000321", ord_qty=2, filled=1, price="50.10",
+                                                        remaining=1)]))
+    DailyCycle(d).post_close(SESSION, after)
+    with d.session_factory() as s:
+        row = s.execute(select(OrderRow).where(OrderRow.idempotency_key == "o1")).scalar_one()
+        assert row.status == "expired" and row.fill_qty == 1    # day order over: only the filled part
+    assert posts(fake) == [] and fake.calls_to(CANCEL_PATH) == []
+
+
+def test_catch_up_reconciles_in_paper_mode():
+    from stockbot.scheduler import catch_up
+
+    d, sw, fake = build(mode="paper")
+    with d.session_factory() as s:
+        s.add(OrderRow(idempotency_key="o1", ticker="AAPL", side="buy", qty=1, kind="new_buy", limit_price=50.25,
+                       status="open", created_at=NOW.replace(tzinfo=None), broker="kis_live",
+                       message="ODNO=0000321;ODT=20261202"))
+        s.commit()
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000321", ord_qty=1, filled=1, price="50.10")]))
+    ran = catch_up(d, DailyCycle(d), NOW)
+    assert ran[0][0] == "live_reconcile"
+    with d.session_factory() as s:
+        assert s.execute(select(OrderRow.status).where(OrderRow.idempotency_key == "o1")).scalar_one() == "filled"
+    assert posts(fake) == [] and not sw.synced                 # reconciling never opens the gate
+
+
+def test_paper_reconcile_needs_the_lease():
+    d, sw, fake = build(mode="paper")
+    kv(d, "live_lease", {"id": "someone-else", "at": NOW.isoformat()})
+    with d.session_factory() as s:
+        s.add(OrderRow(idempotency_key="o1", ticker="AAPL", side="buy", qty=1, kind="new_buy", limit_price=50.25,
+                       status="open", created_at=NOW.replace(tzinfo=None), broker="kis_live",
+                       message="ODNO=0000321;ODT=20261202"))
+        s.commit()
+    assert sw.reconcile_live(NOW) == []
+    assert fake.calls_to(CCNL_PATH) == []
+
+
+def test_staged_sell_waits_for_sync_then_goes_out():
+    d, sw, fake = build(holdings=[("AAPL", 1, "50.0", "50.00")])
+    add_bot_buy(d, "AAPL", qty=1, price=50.0)
+    d.executor.stage([sell("stop1")], auto_mode(d), True, NOW)
+    res = d.executor.execute_ready(NOW)                       # right after a restart: not synced yet
+    assert [(r.status, r.guard) for r in res] == [("deferred", "LIVE_LOCKED")]
+    assert sw.sync(NOW) is True
+    res = d.executor.execute_ready(NOW + timedelta(minutes=1))
+    assert [r.status for r in res] == ["open"] and len(posts(fake)) == 1
+
+
+def test_released_lease_lets_the_next_start_sync_at_once():
+    d, first, fake = build()
+    assert first.sync(NOW) is True
+    first.release_lease()                                     # graceful shutdown
+    second = new_instance(d, fake, d.kis_clock)
+    assert second.sync(NOW + timedelta(minutes=1)) is True
+
+
+def test_lease_alert_does_not_blame_another_instance():
+    d, first, fake = build()
+    first.sync(NOW)
+    second = new_instance(d, fake, d.kis_clock)               # e.g. this bot restarted without a clean stop
+    assert second.sync(NOW + timedelta(minutes=1)) is False
+    assert texts(d, "직전 실행")
+    assert not texts(d, "다른 인스턴스가 실전 주문 중")
+
+
+def test_cash_check_counts_own_unfilled_buys():
+    d, sw, fake = build(cash="100.00")
+    sw.sync(NOW)
+    assert sw.place(buy("b1"), NOW).status == "open"          # $50.25 still open on KIS
+    fake.set("POST", ORDER_PATH, body=order_body("0000124"))
+    res = sw.place(buy("b2", ticker="MSFT"), NOW)             # $100 − $50.25 < $50.25
+    assert res.status == "rejected" and res.guard == "KIS_CASH"
+    assert len(posts(fake)) == 1
+
+
+def test_more_foreign_shares_than_acknowledged_flags_again():
+    from stockbot.telegram.commands import resume_trading
+
+    d, sw, fake = build(holdings=[("TSLA", 5, "200.0", "50.00")])
+    sw.sync(NOW)
+    assert d.runtime().mode.paused
+    assert resume_trading(d) == ["TSLA×5"]
+    sw.sync(NOW + timedelta(minutes=1))
+    assert not d.runtime().mode.paused
+    fake.set("GET", BALANCE_PATH, body=balance_body([("TSLA", 7, "200.0", "50.00")]))
+    sw.sync(NOW + timedelta(minutes=2))
+    assert d.runtime().mode.paused
+    assert texts(d, "TSLA 7주")
+
+
+def test_old_list_acknowledgement_needs_reack():
+    d, sw, fake = build(holdings=[("TSLA", 5, "200.0", "50.00")])
+    kv(d, "kis_ack_unknown", ["TSLA"])                         # format without quantities: fail closed
+    sw.sync(NOW)
+    assert d.runtime().mode.paused
+
+
+def test_session_orders_reads_the_session_ccnl():
+    d, sw, fake = build()
+    fake.set("GET", CCNL_PATH, body=ccnl_body([ccnl_row("0000555", pdno="NVDA", ord_qty=3)]))
+    orders = sw.live.session_orders(NOW)
+    assert [(o.odno, o.ticker, o.ord_qty) for o in orders] == [("0000555", "NVDA", 3)]
+    params = fake.calls_to(CCNL_PATH)[0].params
+    assert (params["ORD_STRT_DT"], params["ORD_END_DT"]) == ("20261201", "20261202")
 
 
 # ------------------------------------------------------------------ daily pipeline in real mode

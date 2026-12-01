@@ -6,10 +6,16 @@ right before the POST in pre_send_check):
   - the live gate is open for this side (env switch, real mode, fresh /kischeck, account synced in this
     process, not paused for buys, hard limits configured)
   - this process holds the live lease (one trading instance per DB)
-  - the order row was created after the switch to real mode (live_since)
-  - buys: hard limits (per order, per day), KIS USD cash, daily loss guard; sells: the bot owns the shares
-Anything that cannot be checked refuses the order (fail closed). A refusal never touches an order row
-that already left the 'staged' state.
+  - the order row was created after the switch to real mode (live_since), and this process synced the
+    account after that switch
+  - buys: hard limits (per order, per day), KIS USD cash minus the bot's own unfilled buys, daily loss
+    guard; sells: the bot's own unsold shares
+Anything that cannot be checked refuses the order (fail closed). Waiting only for a sync or for the lease
+defers the order (it stays 'staged' for a later run); anything else rejects it. Neither ever touches an
+order row that already left the 'staged' state.
+
+In paper mode no live order is ever sent, but while live orders are unresolved reconcile_live() keeps
+recording their fills / cancels / session end (lease required).
 """
 from __future__ import annotations
 
@@ -25,11 +31,8 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from stockbot.broker.base import OrderResult, Quote
-from stockbot.broker.kis import (
-    CCNL_PATH, TR_CCNL, KisBroker, _ccnl_dates, _guard_for, _session_for, odno_of, odt_of,
-)
+from stockbot.broker.kis import UNRESOLVED, KisBroker, _guard_for, odno_of, odt_of
 from stockbot.broker.kis_client import KisError
-from stockbot.broker.kis_parse import parse_fills
 from stockbot.broker.kis_symbols import kis_symbol
 from stockbot.broker.live_gate import LIVE_ENV, LOSS_REASON, LiveGate, daily_loss_guard, loss_session_date
 from stockbot.models import OrderRow
@@ -54,8 +57,14 @@ PEAK_KEY = "kis_live_peak_equity"
 FOREIGN_REASON = "실계좌에 봇이 모르는 보유/주문"
 CONN_REASON = "실전 연결 오류"
 ERRORS_REASON = "실전 API 연속 오류"
-LEASE_REASON = "다른 인스턴스가 실전 주문 중"
+LEASE_REASON = "다른 인스턴스가 실전 주문 중 (직전 실행의 잠금이면 최대 10분 뒤 넘겨받음)"
+NO_LEASE_REASON = "실전 주문 권한 없음 (계좌 동기화 필요)"
+UNSYNCED_REASON = "계좌 동기화 전"  # LiveGate's wording
+RESYNC_REASON = "계좌 동기화 전 (실전 재전환 후 아직 동기화 안 됨)"
+TRANSIENT_REASONS = {UNSYNCED_REASON, RESYNC_REASON, LEASE_REASON, NO_LEASE_REASON}
 STALE_ROW_REASON = "실전 전환 전에 만든 주문"
+# live buy orders whose unfilled part may still take KIS cash
+CASH_HOLDING_STATUSES = ("sending", "open", "cancelling", "unknown")
 # results/exceptions that count as a KIS API error; the first two pause at once (spec 5.7)
 ERROR_GUARDS = {"KIS_AUTH", "KIS_SCHEMA", "KIS_RATE", "KIS_TIMEOUT", "KIS_API", "KIS_ERROR", "KIS_UNKNOWN"}
 PAUSE_GUARDS = {"KIS_AUTH", "KIS_SCHEMA"}
@@ -120,6 +129,7 @@ class SwitchingBroker:
         self._err_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._last_sync_try: datetime | None = None
+        self._synced_since = None  # live_since value the last good sync was made under
         self._alerted: set = set()
 
     # ------------------------------------------------------------ routing
@@ -234,13 +244,28 @@ class SwitchingBroker:
         except Exception as e:  # anything unreadable refuses the order
             problems = [f"실전 주문 점검 실패: {type(e).__name__}: {e}"]
         if problems:
-            return self._refuse(intent, LIVE_LOCKED, ", ".join(problems))
+            # only waiting for a sync / the lease: keep the order staged so a later run retries it (an
+            # emergency stop-loss sell must survive a restart); anything else rejects it
+            defer = all(p in TRANSIENT_REASONS for p in problems)
+            return self._refuse(intent, LIVE_LOCKED, ", ".join(problems), defer=defer, now=now)
         res = self.live.place(intent, now, pre_send_check=self._pre_send_check(now))
         self._after(res)
         return res
 
+    def _sync_problem(self) -> str | None:
+        """The gate may still say 'synced' from before a real -> paper -> real round trip: a sync only
+        counts for the live_since it was made under."""
+        if not self.gate.synced:
+            return None  # the gate reports it
+        with self._sf() as s:
+            since = get_kv(s, LIVE_SINCE_KEY)
+        return None if since is not None and since == self._synced_since else RESYNC_REASON
+
     def _live_problems(self, intent: OrderIntent, now: datetime) -> list[str]:
         out = list(self.gate.reasons(now, side=intent.side))
+        resync = self._sync_problem()
+        if resync:
+            out.append(resync)
         lease = self._lease_problem(now, refresh=not out)
         if lease:
             out.append(lease)
@@ -269,7 +294,7 @@ class SwitchingBroker:
             reasons = self.gate.reasons(now, side=intent.side)
             if reasons:
                 return LIVE_LOCKED, ", ".join(reasons)
-            lease = self._lease_problem(now, refresh=False)
+            lease = self._sync_problem() or self._lease_problem(now, refresh=False)
             if lease:
                 return LIVE_LOCKED, lease
             if intent.side == "sell":
@@ -286,25 +311,36 @@ class SwitchingBroker:
             need = intent.qty * price
             if not (isinstance(cash, (int, float)) and math.isfinite(cash)):
                 return "KIS_CASH", f"KIS 달러 현금을 확인할 수 없음: {cash!r}"
-            if need > cash:
-                return "KIS_CASH", f"KIS 달러 현금 {usd(cash)} < 주문 {usd(need)}"
+            held = self._cash_in_open_buys(intent)
+            if need > cash - held:
+                return "KIS_CASH", (f"KIS 달러 현금 {usd(cash)} − 미체결 매수 {usd(held)} = {usd(cash - held)} "
+                                    f"< 주문 {usd(need)}")
             if daily_loss_guard(self._deps, live, now):
                 return "DAILY_LOSS", LOSS_REASON
             return None
 
         return check
 
-    def _refuse(self, intent: OrderIntent, guard: str, reason: str) -> OrderResult:
+    def _refuse(self, intent: OrderIntent, guard: str, reason: str, *, defer: bool = False,
+                now: datetime | None = None) -> OrderResult:
         """Record the refusal on the order row. Only a 'staged' (or new) row is changed: an order that
-        already went further keeps its state and its own result is returned."""
+        already went further keeps its state and its own result is returned.
+
+        defer=True: the row stays (or is created) 'staged' for a later run; the result is 'deferred'."""
+        from stockbot.execution.executor import STAGE_TTL
+
         reason = _short(reason, 500)
         broker = self.live.name if self.live is not None else LIVE_ENV
+        status = "staged" if defer else "rejected"
         with self._sf() as s:
             row = s.execute(select(OrderRow).where(
                 OrderRow.idempotency_key == intent.idempotency_key)).scalar_one_or_none()
             if row is None:
-                row = row_from_intent(intent, "rejected", False, broker)
+                row = row_from_intent(intent, status, False, "" if defer else broker)
                 row.message, row.guard_code = reason, guard
+                if defer:  # never run forever: same validity as an executor-staged order
+                    row.stage_expires_at = (_aware(now or datetime.now(timezone.utc)) + STAGE_TTL
+                                            ).astimezone(timezone.utc).replace(tzinfo=None)
                 s.add(row)
                 try:
                     s.commit()
@@ -314,11 +350,14 @@ class SwitchingBroker:
                         OrderRow.idempotency_key == intent.idempotency_key)).scalar_one()
                     return KisBroker._result(row)
             else:
+                values = (dict(message=reason, guard_code=guard) if defer else
+                          dict(status="rejected", message=reason, guard_code=guard, broker=broker))
                 s.execute(update(OrderRow).where(OrderRow.id == row.id, OrderRow.status == "staged")
-                          .values(status="rejected", message=reason, guard_code=guard, broker=broker))
+                          .values(**values))
                 s.commit()
                 s.refresh(row)
-            log.warning(redact(f"live order #{row.id} {intent.ticker} {intent.side} refused: {guard} {reason}"))
+            log.warning(redact(f"live order #{row.id} {intent.ticker} {intent.side} "
+                               f"{'deferred' if defer else 'refused'}: {guard} {reason}"))
             return KisBroker._result(row)
 
     # ------------------------------------------------------------ errors / pause
@@ -384,7 +423,7 @@ class SwitchingBroker:
         """None when this process holds the lease (refreshed when asked), else the refusal reason."""
         rec = self._lease()
         if rec is None or not rec.get("id"):
-            return "실전 주문 권한 없음 (계좌 동기화 필요)"
+            return NO_LEASE_REASON
         if rec.get("id") != self.instance_id:
             return LEASE_REASON
         if refresh:
@@ -423,6 +462,8 @@ class SwitchingBroker:
         now = _aware(now)
         with self._sync_lock:
             self._last_sync_try = now
+            with self._sf() as s:
+                since = get_kv(s, LIVE_SINCE_KEY)
             live = self.live
             if live is None:
                 self.gate.mark_unsynced()
@@ -453,6 +494,7 @@ class SwitchingBroker:
                                   f"⛔ 실전 계좌 동기화 실패 — 신규 매수를 멈췄고 동기화될 때까지 실전 주문을 하지 않습니다.\n"
                                   f"{detail}\n확인 후 /resume (PIN)")
                 return False
+            self._synced_since = since
             self.gate.mark_synced()
             self._reset_errors()
             try:
@@ -468,9 +510,60 @@ class SwitchingBroker:
         is shared through the DB and would stop the instance that is trading correctly."""
         self.gate.mark_unsynced()
         self._alert_once(("lease", self.instance_id),
-                         f"⚠️ {LEASE_REASON} — 이 인스턴스는 실전 주문을 하지 않습니다 "
-                         f"(그쪽이 10분 넘게 조용하면 다음 동기화 때 넘겨받음)")
+                         "⚠️ 실전 주문 잠금이 아직 다른 실행에 있습니다 (직전 실행이 남긴 잠금일 수 있음). "
+                         "잠금이 10분 넘게 갱신되지 않으면 다음 동기화 때 넘겨받고, 그때까지 실전 주문은 보류합니다.")
         return False
+
+    def release_lease(self) -> None:
+        """Graceful shutdown: give the lease back so the next start can sync at once."""
+        try:
+            with self._sf() as s:
+                rec = get_kv(s, LEASE_KEY)
+                if isinstance(rec, dict) and rec.get("id") == self.instance_id:
+                    set_kv(s, LEASE_KEY, None)
+                    s.commit()
+        except Exception as e:
+            log.warning(redact(f"live lease release failed: {type(e).__name__}: {e}"))
+
+    # ------------------------------------------------------------ live orders while in paper mode
+    def unresolved_live_orders(self) -> int:
+        if self.live is None:
+            return 0
+        with self._sf() as s:
+            return len(s.execute(select(OrderRow.id).where(
+                OrderRow.broker == self.live.name,
+                OrderRow.status.in_(UNRESOLVED + ("sending",)))).all())
+
+    def reconcile_live(self, now: datetime) -> list[OrderResult]:
+        """Paper mode, live orders still unresolved: keep KIS as the truth for them (fills, cancels of
+        expired remainders, session end). Never sends a new order. Needs the lease (one process only);
+        separate from the gate's 'synced' flag, which only real mode sets."""
+        if self.live is None or self.is_real() or not self.unresolved_live_orders():
+            return []
+        now = _aware(now)
+        with self._sync_lock:
+            if not self._lease_free(now):
+                self._alert_once(("reconcile_lease", self.instance_id),
+                                 "⚠️ 남은 실전 주문 확인을 다른 실행이 잠그고 있어 이번에는 건너뜁니다.")
+                return []
+            self._write_lease(now)
+            try:
+                self.live.mark_interrupted()
+                out = self.live.process_open_orders(now)
+            except Exception as e:  # paper mode: alert, no pause (the pause would stop paper buys)
+                detail = _short(f"{type(e).__name__}: {e}")
+                log.error(f"live reconcile failed: {detail}")
+                self._alert_once(("reconcile_err", now.date().isoformat()),
+                                 f"⚠️ 모의 모드에서 남은 실전 주문 확인 실패: {detail} — 다음 작업 때 다시 시도")
+                return []
+        return out
+
+    def live_summary(self) -> tuple[dict[str, int], int]:
+        """(the bot's live holdings by its own records, number of live orders still being reconciled)."""
+        if self.live is None:
+            return {}, 0
+        return ({t: n for t, n in sorted(self._bot_net_qty().items()) if n > 0},
+                self.unresolved_live_orders())
 
     # ------------------------------------------------------------ foreign state
     def _bot_net_qty(self) -> dict[str, int]:
@@ -491,22 +584,34 @@ class SwitchingBroker:
                 OrderRow.idempotency_key != intent.idempotency_key)).all()
         return sum(max(q - (f or 0), 0) for q, f in rows)
 
-    def _foreign_state(self, now: datetime, kis_pos: dict[str, PositionView]) -> list[tuple[str, str]]:
-        """(ack key, label) for each KIS holding beyond what the bot bought, and each of the session's KIS
-        orders that is not one of ours."""
+    def _cash_in_open_buys(self, intent: OrderIntent) -> float:
+        """Dollars the bot's other unfilled live buys may still take: (qty - fill_qty) x limit price."""
+        with self._sf() as s:
+            rows = s.execute(select(OrderRow.qty, OrderRow.fill_qty, OrderRow.limit_price).where(
+                OrderRow.broker == self.live.name, OrderRow.side == "buy",
+                OrderRow.status.in_(CASH_HOLDING_STATUSES),
+                OrderRow.idempotency_key != intent.idempotency_key)).all()
+        total = 0.0
+        for q, f, p in rows:
+            left = max((q or 0) - (f or 0), 0)
+            if left and (p is None or not math.isfinite(p)):
+                raise ValueError("실전 미체결 매수에 지정가가 없어 남은 현금을 계산할 수 없음")
+            total += left * (p or 0.0)
+        return total
+
+    def _foreign_state(self, now: datetime, kis_pos: dict[str, PositionView]) -> list[tuple[str, int, str]]:
+        """(ack key, qty, label) for each KIS holding beyond what the bot bought (qty = the extra shares)
+        and each of the session's KIS orders that is not one of ours (qty = 1)."""
         live = self.live
         by_sym: dict[str, int] = defaultdict(int)
         for t, n in self._bot_net_qty().items():
             by_sym[kis_symbol(t) or t] += n
-        items: list[tuple[str, str]] = []
+        items: list[tuple[str, int, str]] = []
         for sym, p in sorted(kis_pos.items()):
             own = max(by_sym.get(sym, 0), 0)
             if p.qty > own:
-                items.append((sym, f"{sym} {p.qty}주 보유 (봇 기록 {own}주)"))
-        start, end = _ccnl_dates(_session_for(now))
-        raw = live.client.get_all(CCNL_PATH, live.client.tr(TR_CCNL),
-                                  live._ccnl_params(start.strftime("%Y%m%d"), end.strftime("%Y%m%d")),
-                                  list_key="output")
+                items.append((sym, p.qty - own, f"{sym} {p.qty}주 보유 (봇 기록 {own}주)"))
+        fills = live.session_orders(now)
         known: set[tuple[str, str]] = set()
         known_undated: set[str] = set()
         unlinked: set[tuple[str | None, str, int]] = set()
@@ -519,23 +624,25 @@ class SwitchingBroker:
                     known_undated.add(o)
                 elif r.status in ("unknown", "sending"):  # lost answer: KIS may list it without our odno
                     unlinked.add((kis_symbol(r.ticker), r.side, r.qty))
-        for f in parse_fills(raw):
+        for f in fills:
             if f.is_amendment or (f.ord_dt, f.odno) in known or f.odno in known_undated:
                 continue
             if (f.ticker, f.side, f.ord_qty) in unlinked:
                 continue
             side_ko = "매수" if f.side == "buy" else "매도"
-            items.append((f"order:{f.ord_dt}:{f.odno}", f"{f.ticker} {side_ko} {f.ord_qty}주 주문 {f.odno} ({f.ord_dt})"))
+            items.append((f"order:{f.ord_dt}:{f.odno}", 1,
+                          f"{f.ticker} {side_ko} {f.ord_qty}주 주문 {f.odno} ({f.ord_dt})"))
         return items
 
-    def _apply_foreign(self, items: list[tuple[str, str]]) -> None:
+    def _apply_foreign(self, items: list[tuple[str, int, str]]) -> None:
+        """Pause buys + alert for anything not acknowledged: a holding counts as acknowledged only up to
+        the quantity acknowledged (more shares later -> flagged again)."""
         with self._sf() as s:
-            acked = get_kv(s, ACK_KEY) or []
-            acked = {a for a in acked if isinstance(a, str)} if isinstance(acked, list) else set()
+            acked = read_acks(get_kv(s, ACK_KEY))
             prev = get_kv(s, UNKNOWN_ALERTED_KEY)
-            set_kv(s, UNKNOWN_CUR_KEY, [k for k, _ in items])
-            unacked = [(k, label) for k, label in items if k not in acked]
-            keys = sorted(k for k, _ in unacked)
+            set_kv(s, UNKNOWN_CUR_KEY, {k: q for k, q, _ in items})
+            unacked = [(k, q, label) for k, q, label in items if q > acked.get(k, 0)]
+            keys = sorted(f"{k}={q}" for k, q, _ in unacked)
             if not unacked:
                 set_kv(s, UNKNOWN_ALERTED_KEY, [])  # a later reappearance alerts again
             s.commit()
@@ -544,23 +651,32 @@ class SwitchingBroker:
         self._pause(FOREIGN_REASON)
         if keys != prev:
             text = ("⛔ 실계좌에 봇이 모르는 보유/주문이 있어 신규 매수를 멈췄습니다. 봇은 이것들을 건드리지 않습니다.\n"
-                    + "\n".join(f"- {label}" for _, label in unacked)
-                    + "\n확인 후 /resume (PIN) 하면 지금 목록은 인정하고 다시 멈추지 않습니다.")
+                    + "\n".join(f"- {label}" for _, _, label in unacked)
+                    + "\n확인 후 /resume (PIN) 하면 지금 수량까지 인정하고, 더 늘지 않는 한 다시 멈추지 않습니다.")
             if self._send(text):
                 with self._sf() as s:
                     set_kv(s, UNKNOWN_ALERTED_KEY, keys)
                     s.commit()
 
 
+def read_acks(v) -> dict[str, int]:
+    """Acknowledged foreign items {key: qty}. Anything else (incl. the old plain-list format, which had no
+    quantities) counts as nothing acknowledged: fail closed, the user re-acknowledges with /resume."""
+    if not isinstance(v, dict):
+        return {}
+    return {k: int(q) for k, q in v.items()
+            if isinstance(k, str) and isinstance(q, int) and not isinstance(q, bool) and q > 0}
+
+
 def acknowledge_unknown(deps) -> list[str]:
-    """/resume (PIN): accept the foreign holdings/orders found by the latest sync. Returns them."""
+    """/resume (PIN, Telegram or web): accept the foreign holdings/orders found by the latest sync, at
+    their current quantities. Returns labels like 'TSLA×5'."""
     with deps.session_factory() as s:
-        cur = get_kv(s, UNKNOWN_CUR_KEY) or []
-        cur = [c for c in cur if isinstance(c, str)] if isinstance(cur, list) else []
+        cur = read_acks(get_kv(s, UNKNOWN_CUR_KEY))
         if not cur:
             return []
-        old = get_kv(s, ACK_KEY) or []
-        old = [a for a in old if isinstance(a, str)] if isinstance(old, list) else []
-        set_kv(s, ACK_KEY, old + [c for c in cur if c not in old])
+        acks = read_acks(get_kv(s, ACK_KEY))
+        acks.update(cur)
+        set_kv(s, ACK_KEY, acks)
         s.commit()
-    return cur
+    return [f"{k}×{q}" if not k.startswith("order:") else k for k, q in sorted(cur.items())]

@@ -88,6 +88,21 @@ def test_real_mode_refused_without_broker(authed):
     assert r.status_code == 409
 
 
+def test_web_resume_acknowledges_like_telegram(authed, deps):
+    from stockbot.settings_store import get_kv, set_kv
+    from stockbot.telegram.commands import set_paused
+
+    set_paused(deps, True, "실계좌에 봇이 모르는 보유/주문")
+    with deps.session_factory() as s:
+        set_kv(s, "kis_unknown_current", {"TSLA": 5})
+        s.commit()
+    assert authed.patch("/api/settings", json={"mode": {"paused": False}}).status_code == 403  # PIN needed
+    assert authed.patch("/api/settings", json={"mode": {"paused": False}, "pin": "1234"}).status_code == 200
+    assert not deps.runtime().mode.paused
+    with deps.session_factory() as s:
+        assert get_kv(s, "kis_ack_unknown") == {"TSLA": 5}
+
+
 def test_approve_endpoint(authed, pending_approval_id):
     assert authed.post(f"/api/approvals/{pending_approval_id}/approve").json()["result"] == "ok"
     assert authed.post(f"/api/approvals/{pending_approval_id}/approve").json()["result"] == "already"

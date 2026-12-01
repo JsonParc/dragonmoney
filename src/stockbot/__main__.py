@@ -189,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         sched.shutdown(wait=False)
         if poller:
             poller.stop()
+        release = getattr(deps.broker, "release_lease", None)
+        if callable(release):  # graceful stop: the next start can take over live trading at once
+            release()
     return 0
 
 

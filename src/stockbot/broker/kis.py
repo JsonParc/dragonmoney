@@ -494,6 +494,14 @@ class KisBroker:
             "CTX_AREA_FK200": "", "CTX_AREA_NK200": "",
         }
 
+    def session_orders(self, now: datetime) -> list[KisFill]:
+        """Every KIS order (inquire-ccnl) of the current or just-closed session. Raises on failure."""
+        start, end = _ccnl_dates(_session_for(now))
+        raw = self.client.get_all(CCNL_PATH, self.client.tr(TR_CCNL),
+                                  self._ccnl_params(start.strftime("%Y%m%d"), end.strftime("%Y%m%d")),
+                                  list_key="output")
+        return parse_fills(raw)
+
     def process_open_orders(self, now: datetime, allow_buys: bool = True) -> list[OrderResult]:
         """One inquire-ccnl over the current (or just-closed) session, then: record fills, finish orders,
         cancel expired remainders, reconcile unknowns; after the session close + grace, finalise the

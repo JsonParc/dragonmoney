@@ -99,7 +99,7 @@ class DailyCycle:
 
         with self.d.session_factory() as s:
             rows = s.execute(select(OrderRow).where(OrderRow.created_at >= naive_utc(now - timedelta(hours=24)),
-                                                    OrderRow.side == "buy",
+                                                    OrderRow.side == "buy", self._mine(OrderRow),
                                                     OrderRow.status.in_(RECENT_STATUSES + ("expired",)))).scalars().all()
             out = []
             for r in rows:
@@ -113,6 +113,16 @@ class DailyCycle:
                     i.limit_price = r.fill_price
                 out.append(i)
             return out
+
+    def _mine(self, OrderRow):
+        """Rows that use the ACTIVE broker's money: its own rows, rows nobody claimed yet (staged by the
+        executor, broker ''), and every staged row (the active broker will run it). Leftover paper rows
+        never shrink the live budget; stuck live rows never block paper."""
+        from sqlalchemy import or_
+
+        name = getattr(self.d.broker, "name", None)
+        return or_(OrderRow.broker == name, OrderRow.broker.is_(None), OrderRow.broker == "",
+                   OrderRow.status == "staged")
 
     def _mark(self, name: str, session_date: date) -> None:
         with self.d.session_factory() as s:
@@ -130,7 +140,7 @@ class DailyCycle:
         from stockbot.orders_store import intent_from_row
 
         with self.d.session_factory() as s:
-            rows = s.execute(select(OrderRow).where(OrderRow.side == "buy",
+            rows = s.execute(select(OrderRow).where(OrderRow.side == "buy", self._mine(OrderRow),
                                                     OrderRow.status.in_(PENDING_STATUSES))).scalars().all()
             out = []
             for r in rows:
@@ -169,12 +179,20 @@ class DailyCycle:
         is_real = getattr(b, "is_real", None)
         return b if callable(is_real) and is_real() else None
 
+    def _reconcile_live(self, now: datetime) -> list:
+        """Paper mode with live orders left over from real mode: keep recording their fills / cancels /
+        session end (never a new live order). A no-op in real mode and for a plain PaperBroker."""
+        fn = getattr(self.d.broker, "reconcile_live", None)
+        return fn(now) if callable(fn) else []
+
     def post_close(self, session_date: date, now: datetime) -> CycleReport:
         d, rep = self.d, CycleReport()
         live = self._live()
         if live is not None:  # finalise the session's live orders (day orders) before planning the next one
             live.ensure_synced(now)
             live.process_open_orders(now)
+        else:
+            self._reconcile_live(now)
         cfg = d.runtime()
         held = list(d.broker.positions())
         self._refresh(session_date, now, held)
@@ -242,6 +260,8 @@ class DailyCycle:
         live = self._live()
         if live is not None:  # daily account sync + loss baseline (spec 5.6); failures pause inside
             live.sync(now)
+        else:
+            self._reconcile_live(now)
         return NewsWatcher(self.d).poll(now)
 
     def at_open(self, session_date: date, now: datetime, final: bool = False):
@@ -254,12 +274,15 @@ class DailyCycle:
         allow = not cfg.mode.paused and not circuit_breaker_tripped(pf, cfg.risk)
         results = d.executor.execute_ready(now, allow_buys=allow)
         results += d.broker.process_open_orders(now, allow_buys=allow)
+        if live is None:
+            results += self._reconcile_live(now)
         self._mark("open", session_date)
         bad = [r for r in results if r.guard == "BAD_QUOTE"]
         if bad:
             self._pause([f"시세 이상 ({', '.join(sorted({r.ticker for r in bad}))}): {bad[0].message}"])
-        # a live order whose answer was lost waits for reconciliation (already alerted): not a stale quote
-        waiting = [r for r in results if r.status == "deferred" and r.guard != "KIS_UNKNOWN"]
+        # not a stale quote: a live order whose answer was lost waits for reconciliation (already alerted),
+        # a live order waiting for the account sync / the live lease stays staged for the next run
+        waiting = [r for r in results if r.status == "deferred" and r.guard not in ("KIS_UNKNOWN", "LIVE_LOCKED")]
         if final and waiting:
             self._pause([f"시세 지연이 계속되어 주문 {len(waiting)}건 미체결 ({', '.join(sorted({r.ticker for r in waiting}))})"])
         filled = [r for r in results if r.status == "filled"]

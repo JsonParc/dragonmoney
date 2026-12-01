@@ -142,7 +142,14 @@ def live_mode_problems(deps, now: datetime) -> list[str]:
 
 
 def set_broker_mode(deps, value: str, now: datetime | None = None) -> tuple[bool, str]:
+    """Switch paper/real. /mode paper is never refused (it is the emergency cut).
+
+    Order matters (no window where a stale sync or an old switch time could let an order out):
+    live_since is written first, then the live gate is closed (unsynced), and only then the mode saved.
+    Switching to real then syncs the account."""
     now = now or datetime.now(timezone.utc)
+    if value not in ("paper", "real"):
+        return False, "사용법: /mode paper 또는 /mode real"
     if value == "real":
         problems = live_mode_problems(deps, now)
         if problems:
@@ -152,22 +159,56 @@ def set_broker_mode(deps, value: str, now: datetime | None = None) -> tuple[bool
     cfg = deps.runtime()
     with deps.session_factory() as s:
         no_since = get_kv(s, "live_since") is None
+    changed = cfg.mode.broker != value
     # the switch time moves only when turning real on (or when it was never recorded): asking again while
     # already real must not invalidate orders staged since
-    switching_on = value == "real" and (cfg.mode.broker != "real" or no_since)
+    switching_on = value == "real" and (changed or no_since)
+    if switching_on:
+        with deps.session_factory() as s:  # orders made before this moment are never sent live
+            set_kv(s, "live_since", now.isoformat())
+            s.commit()
+    gate = getattr(deps, "live_gate", None)
+    if (changed or switching_on) and gate is not None:
+        gate.mark_unsynced()  # a sync from an earlier real period never counts again
     cfg.mode.broker = value
     deps.save_runtime(cfg)
+    if value == "paper":
+        return True, "브로커를 모의로 전환했습니다." + _live_left_behind(deps)
     if not switching_on:
-        return True, f"브로커를 {'실전' if value == 'real' else '모의'}로 전환했습니다."
-    with deps.session_factory() as s:  # orders made before this moment are never sent live
-        set_kv(s, "live_since", now.isoformat())
-        s.commit()
+        return True, "브로커를 실전으로 전환했습니다."
     msg = "브로커를 실전으로 전환했습니다. 이전에 만든 주문은 실전으로 보내지 않습니다."
     sync = getattr(deps.broker, "sync", None)
     if callable(sync):
         msg += (" 계좌 동기화 완료." if sync(now) else
                 " 계좌 동기화 실패 — 동기화될 때까지 실전 주문을 하지 않습니다.")
     return True, msg
+
+
+def _live_left_behind(deps) -> str:
+    """What stays in the live account after /mode paper (the bot stops managing it)."""
+    summary = getattr(deps.broker, "live_summary", None)
+    if not callable(summary):
+        return ""
+    try:
+        holdings, open_orders = summary()
+    except Exception:  # noqa: BLE001 - the switch already happened; say we could not list
+        return "\n⚠️ 실계좌 보유 목록을 읽지 못했습니다. 실계좌 보유 종목은 이제 봇이 관리하지 않습니다 (손절 포함)."
+    lines = []
+    if holdings:
+        lines.append("⚠️ 실계좌 보유 종목은 이제 봇이 관리하지 않습니다 (손절 포함): "
+                     + ", ".join(f"{t} × {q}주" for t, q in holdings.items()))
+    if open_orders:
+        lines.append(f"남은 실전 주문 {open_orders}건은 결과(체결·취소)만 계속 확인하고 새 실전 주문은 내지 않습니다.")
+    return ("\n" + "\n".join(lines)) if lines else ""
+
+
+def resume_trading(deps) -> list[str]:
+    """/resume (PIN) from Telegram or the web: unpause and acknowledge the foreign live holdings/orders
+    found by the latest sync (at their current quantities). Returns what was acknowledged."""
+    from stockbot.broker.switching import acknowledge_unknown
+
+    set_paused(deps, False)
+    return acknowledge_unknown(deps)
 
 
 def decide_approval(deps, approval_id: int, approve: bool, now: datetime) -> str:
@@ -344,10 +385,7 @@ class CommandService:
             set_automation(self.d, "auto")
             return Reply("자동 모드를 켰습니다. 정해둔 한도 안에서 승인 없이 매수합니다.")
         if action == "resume":
-            from stockbot.broker.switching import acknowledge_unknown
-
-            set_paused(self.d, False)
-            acked = acknowledge_unknown(self.d)
+            acked = resume_trading(self.d)
             extra = (f"\n실계좌의 봇이 모르는 보유/주문({', '.join(acked)})은 확인한 것으로 보고 건드리지 않습니다."
                      if acked else "")
             return Reply("재개했습니다." + extra)

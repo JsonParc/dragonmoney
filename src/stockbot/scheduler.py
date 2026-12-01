@@ -55,6 +55,9 @@ def catch_up(deps, cycle, now: datetime) -> list[tuple[str, date]]:
     if callable(is_real) and is_real():
         deps.broker.sync(now)
         ran.append(("live_sync", now.astimezone(KST).date()))
+    elif callable(getattr(deps.broker, "reconcile_live", None)):
+        if deps.broker.reconcile_live(now) or deps.broker.unresolved_live_orders():
+            ran.append(("live_reconcile", now.astimezone(KST).date()))
     today = now.astimezone(KST).date()
     latest = None
     for k in range(7):

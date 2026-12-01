@@ -94,12 +94,44 @@ def test_exposure_counts_live_orders_in_flight():
                            broker="kis_live"))
         s.commit()
     c = DailyCycle(deps)
+
+    class Live:  # real mode: the active broker is kis_live
+        name = "kis_live"
+    deps.broker = Live()
     recent = {i.ticker: (i.qty, i.limit_price) for i in c._recent_orders(NOW)}
     assert recent == {"T0": (1, 10.0), "T1": (1, 10.0), "T2": (2, 10.0), "T3": (3, 10.0), "T4": (4, 10.0),
                       "T5": (2, 9.0)}                         # expired: only the filled part
     pending = {i.ticker: i.qty for i in c._pending_buys()}
     # in flight: the not-yet-filled part (the filled part is already a position)
     assert pending == {"T0": 1, "T1": 1, "T2": 2, "T3": 2, "T4": 1}
+
+
+def _row(deps, key, broker, status, qty=1):
+    created = (NOW - timedelta(hours=1)).astimezone(timezone.utc).replace(tzinfo=None)
+    with deps.session_factory() as s:
+        s.add(OrderRow(idempotency_key=key, ticker=key.upper(), side="buy", qty=qty, kind="new_buy",
+                       limit_price=10.0, status=status, created_at=created, broker=broker))
+        s.commit()
+
+
+def test_exposure_counts_only_the_active_broker():
+    deps = make_deps()
+    _row(deps, "paperopen", "paper", "open")
+    _row(deps, "paperfill", "paper", "filled")
+    _row(deps, "liveunk", "kis_live", "unknown")
+    _row(deps, "livefill", "kis_live", "filled")
+    _row(deps, "staged", "", "staged")
+    _row(deps, "livestaged", "kis_live", "staged")   # market-closed deferral: the active broker will run it
+    c = DailyCycle(deps)
+    # paper mode: stuck live rows never block paper
+    assert {i.ticker for i in c._pending_buys()} == {"PAPEROPEN", "STAGED", "LIVESTAGED"}
+    assert {i.ticker for i in c._recent_orders(NOW)} == {"PAPEROPEN", "PAPERFILL", "STAGED", "LIVESTAGED"}
+
+    class Live:  # real mode: the active broker is kis_live
+        name = "kis_live"
+    deps.broker = Live()
+    assert {i.ticker for i in c._pending_buys()} == {"LIVEUNK", "STAGED", "LIVESTAGED"}
+    assert {i.ticker for i in c._recent_orders(NOW)} == {"LIVEUNK", "LIVEFILL", "STAGED", "LIVESTAGED"}
 
 
 def test_price_failure_recorded_in_health():
