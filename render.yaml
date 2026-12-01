@@ -9,6 +9,8 @@ services:
       name: stockbot-data
       mountPath: /app/data
       sizeGB: 2
+    # Before trading the real account, set this to "off" (README "실전 연결"): a commit must never restart a live
+    # bot by itself. Deploy by hand from the Render dashboard while live.
     autoDeployTrigger: commit
     envVars:
       - key: STOCKBOT_WEB_PASSWORD
@@ -35,3 +37,28 @@ services:
         sync: false
       - key: STOCKBOT_PRUNE_LLM_CACHE_DAYS
         value: "30"
+      # Korea Investment & Securities (KIS). Secrets: set in the dashboard only (blank = not configured).
+      # Live keys and STOCKBOT_LIVE_TRADING_ENABLED=true belong on ONE machine only (README "실전 연결").
+      - key: STOCKBOT_KIS_MOCK_APP_KEY
+        sync: false
+      - key: STOCKBOT_KIS_MOCK_APP_SECRET
+        sync: false
+      - key: STOCKBOT_KIS_MOCK_ACCOUNT
+        sync: false
+      - key: STOCKBOT_KIS_LIVE_APP_KEY
+        sync: false
+      - key: STOCKBOT_KIS_LIVE_APP_SECRET
+        sync: false
+      - key: STOCKBOT_KIS_LIVE_ACCOUNT
+        sync: false
+      # Live lock 1: off. Turn on by hand in the dashboard (README "휴대폰으로 실전 켜기").
+      - key: STOCKBOT_LIVE_TRADING_ENABLED
+        value: "false"
+      # Hard money limits, read only from here (never from the web page or Telegram). Missing = no live orders.
+      # Pre-enlistment test values: 100 / 200 / 30. Raise later in the dashboard (the service restarts).
+      - key: STOCKBOT_LIVE_MAX_ORDER_USD
+        sync: false
+      - key: STOCKBOT_LIVE_MAX_DAILY_BUY_USD
+        sync: false
+      - key: STOCKBOT_LIVE_MAX_DAILY_LOSS_USD
+        sync: false
