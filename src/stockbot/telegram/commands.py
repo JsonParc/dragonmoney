@@ -120,10 +120,13 @@ def set_automation(deps, value: str) -> None:
     deps.save_runtime(cfg)
 
 
-def set_paused(deps, paused: bool, reason: str | None = None) -> None:
-    cfg = deps.runtime()
-    cfg.mode.paused, cfg.mode.pause_reason = paused, (reason if paused else None)
-    deps.save_runtime(cfg)
+def set_paused(deps, paused: bool, reason: str | None = None, code: str | None = None) -> None:
+    """True: add a pause reason (default: the user's) next to any other. False: clear every reason."""
+    from stockbot.pause import USER, add_pause, clear_pauses, update_runtime
+    if paused:
+        add_pause(deps, code or USER, reason or "사용자 일시정지")
+    else:
+        update_runtime(deps, clear_pauses)
 
 
 STOP_REPLY = ("⛔ 긴급 정지: 토론·AI 호출·매수·일반 매도를 멈췄습니다. 강제 손절은 계속 동작합니다. "
@@ -135,12 +138,15 @@ def set_halted(deps, reason: str = "사용자 긴급 정지") -> None:
     pause reason is kept), so every buy check that knows only 'paused' refuses too. Cleared only by
     resume_trading (/resume, PIN)."""
     from stockbot.halt_latch import engage
+    from stockbot.pause import HALT, _apply, pause_reasons, update_runtime
     engage(deps.session_factory)
-    cfg = deps.runtime()
-    cfg.mode.halted, cfg.mode.halt_reason = True, reason
-    if not cfg.mode.paused:
-        cfg.mode.paused, cfg.mode.pause_reason = True, reason
-    deps.save_runtime(cfg)
+
+    def fn(cfg):
+        cfg.mode.halted, cfg.mode.halt_reason = True, reason
+        r = pause_reasons(cfg.mode)
+        r.setdefault(HALT, reason)
+        _apply(cfg.mode, r)
+    update_runtime(deps, fn)
 
 
 def set_budget(deps, amount: float) -> None:
@@ -235,11 +241,13 @@ def resume_trading(deps) -> list[str]:
     from stockbot.broker.switching import acknowledge_unknown, clear_transient_block
 
     from stockbot.halt_latch import resume
+    from stockbot.pause import clear_pauses, update_runtime
+
     def clear():
-        cfg = deps.runtime()
-        cfg.mode.paused, cfg.mode.pause_reason = False, None
-        cfg.mode.halted, cfg.mode.halt_reason = False, None
-        deps.save_runtime(cfg)
+        def fn(cfg):
+            clear_pauses(cfg)
+            cfg.mode.halted, cfg.mode.halt_reason = False, None
+        update_runtime(deps, fn)
     resume(deps.session_factory, clear)
     clear_transient_block(deps)
     return acknowledge_unknown(deps)

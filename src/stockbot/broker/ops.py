@@ -27,6 +27,7 @@ from stockbot.broker.live_gate import (
 from stockbot.market_calendar import is_market_open
 from stockbot.models import OrderRow
 from stockbot.orders_store import aware_utc, naive_utc
+from stockbot.pause import pause_reasons
 from stockbot.risk.hard_limits import HardLimits, check_hard_limits, today_buy_usd, usd
 from stockbot.risk.rules import OrderIntent
 from stockbot.secrets_filter import redact
@@ -452,22 +453,20 @@ def reset_peak(deps, now: datetime) -> str:
 
 
 def _lift_breaker_pause(deps) -> str:
-    """After a /resetpeak (already PIN-checked): a pause whose ONLY reason is the drawdown breaker is lifted too,
-    so one command does the job. Any other or additional reason, or an emergency stop, keeps it (/resume)."""
-    from stockbot.config import trading_halted
-    from stockbot.telegram.commands import set_paused
+    """After a /resetpeak (already PIN-checked): remove ONLY the drawdown breaker's pause reason, atomically
+    (Codex §7.12). Buys resume only when no other reason is left; /stop keeps its own reason (and the halt)."""
+    from stockbot.pause import BREAKER, remove_pause
 
     try:
-        m = deps.runtime().mode
-        reason = m.pause_reason or ""
-        if not m.paused:
-            return "신규 매수 일시정지는 걸려 있지 않습니다."
-        if trading_halted(m) or not reason.startswith("서킷브레이커") or ";" in reason:
-            return f"일시정지는 그대로입니다 ({reason or '사유 없음'}). 확인 후 /resume (PIN)"
-        set_paused(deps, False)
+        had = BREAKER in pause_reasons(deps.runtime().mode)
+        left = remove_pause(deps, BREAKER)
     except Exception as e:  # noqa: BLE001 - the new peak is stored; only the pause stays
         log.warning(redact(f"/resetpeak: pause not lifted: {type(e).__name__}: {e}"))
         return "일시정지를 풀지 못했습니다. /resume (PIN)"
+    if left:
+        return ("일시정지는 다른 사유로 그대로입니다: " + "; ".join(left.values()) + "\n확인 후 /resume (PIN)")
+    if not had:
+        return "신규 매수 일시정지는 걸려 있지 않습니다."
     log.warning("drawdown-breaker pause lifted by /resetpeak")
     return "서킷브레이커로 멈췄던 신규 매수를 다시 허용합니다 (/resume 불필요)."
 

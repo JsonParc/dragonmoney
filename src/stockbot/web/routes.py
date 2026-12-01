@@ -146,16 +146,22 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
         # resuming (PIN checked above) = Telegram /resume: clears the pause AND the /stop halt
         resuming = ((cur.mode.paused or cur.mode.halted)
                     and (mode.get("paused") is False or mode.get("halted") is False))
+        from stockbot.pause import HALT, USER, pause_reasons
         merged = _deep_merge(cur.model_dump(mode="json"), body)
-        if merged.get("mode", {}).get("paused") is False:
-            merged["mode"]["pause_reason"] = None
         mm = merged.get("mode", {})
+        reasons = pause_reasons(cur.mode)  # independent reasons (Codex §7.12): never edited raw from the web
+        if mm.get("paused") is False:
+            reasons = {}
+        elif mm.get("paused") is True and not cur.mode.paused:  # same as Telegram /pause
+            reasons[USER] = mm.get("pause_reason") or "웹에서 일시정지"
         if mm.get("halted") is False:
             mm["halt_reason"] = None
         elif mm.get("halted") is True and not cur.mode.halted:  # same as Telegram /stop (set_halted)
             mm["halt_reason"] = mm.get("halt_reason") or "웹에서 긴급 정지"
-            if not mm.get("paused"):
-                mm["paused"], mm["pause_reason"] = True, mm["halt_reason"]
+            reasons.setdefault(HALT, mm["halt_reason"])
+        if "mode" in merged:
+            mm["pause_reasons"], mm["paused"] = reasons, bool(reasons)
+            mm["pause_reason"] = "; ".join(reasons.values()) if reasons else None
         try:
             new = RuntimeConfig.model_validate(merged)
         except Exception as e:

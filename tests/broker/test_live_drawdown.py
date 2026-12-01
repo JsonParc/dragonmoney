@@ -334,12 +334,12 @@ def test_unknown_basis_blocks_buys_without_a_pin_pause():
 
 # ------------------------------------------------------------------ /resetpeak: easy to manage
 def test_resetpeak_also_lifts_a_pause_caused_only_by_the_breaker():
+    from stockbot.pause import BREAKER
+    from stockbot.pipeline.daily import DailyCycle
     d, sw, fake = build(cash="1000.00")
     set_budget(d, 500)
     loss(d, 120.0)
-    cfg = d.runtime()
-    cfg.mode.paused, cfg.mode.pause_reason = True, "서킷브레이커: 고점 대비 -24.0% (해제: /resetpeak, PIN)"
-    d.save_runtime(cfg)
+    DailyCycle(d)._pause([(BREAKER, "서킷브레이커: 고점 대비 -24.0% (해제: /resetpeak, PIN)")])  # the real path
     text = reset_peak(d, NOW)
     assert not d.runtime().mode.paused and "다시 허용" in text
 

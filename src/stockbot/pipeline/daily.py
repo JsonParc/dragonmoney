@@ -102,18 +102,21 @@ class DailyCycle:
             d.health.record("prices", False, str(e), now)
         ingest_news(d, now, held)
 
-    def _guards(self, session_date: date, now: datetime, pf, cfg) -> list[str]:
+    def _guards(self, session_date: date, now: datetime, pf, cfg) -> list[tuple[str, str]]:
+        """(pause reason code, text) for each tripped guard."""
+        from stockbot.pause import AUTO, BREAKER
+
         d = self.d
-        trips = []
+        trips: list[tuple[str, str]] = []
         fills = d.broker.fills_since(now - timedelta(days=14))
         for t in (check_churn(fills, session_date, cfg.risk),
                   check_consecutive_losses(d.broker.realized_pnls() if hasattr(d.broker, "realized_pnls") else [],
                                            cfg.risk)):
             if t:
-                trips.append(t.message)
+                trips.append((AUTO, t.message))
         if circuit_breaker_tripped(pf, cfg.risk):
             if math.isfinite(pf.drawdown_equity) and math.isfinite(pf.peak_equity):
-                trips.append(f"서킷브레이커: {drawdown_text(pf)} (해제: /resetpeak, PIN)")
+                trips.append((BREAKER, f"서킷브레이커: {drawdown_text(pf)} (해제: /resetpeak, PIN)"))
             else:  # unreadable basis: buys stay blocked each cycle (apply_risk / at_open) until it is readable
                 # again, but no persisted pause for what may be a one-off data gap
                 log.warning("drawdown basis unreadable: new buys blocked this cycle")
@@ -180,14 +183,21 @@ class DailyCycle:
                 out.append(i)
             return out
 
-    def _pause(self, reasons: list[str]) -> None:
-        cfg = self.d.runtime()  # fresh: never undo a user change made meanwhile
-        if not cfg.mode.paused:
-            cfg.mode.paused = True
-            cfg.mode.pause_reason = "; ".join(reasons)
-            self.d.save_runtime(cfg)
-            self.d.notifier.send("⛔ 자동 정지: 신규 매수를 멈췄습니다.\n사유: " + cfg.mode.pause_reason +
-                                 "\n확인 후 /resume (PIN) 으로 재개하세요.")
+    def _pause(self, reasons: list[tuple[str, str] | str]) -> None:
+        """Add each (code, text) as its own pause reason (plain text = AUTO), next to any active one; alert
+        about the reasons that are new (Codex §7.12: a reason arriving while already paused is kept)."""
+        from stockbot.pause import AUTO, BREAKER, add_pauses
+
+        items = [r if isinstance(r, tuple) else (AUTO, r) for r in reasons]
+        merged: dict[str, list[str]] = {}
+        for code, text in items:  # one entry per code: several AUTO trips share one reason
+            merged.setdefault(code, []).append(text)
+        new = add_pauses(self.d, [(c, "; ".join(ts)) for c, ts in merged.items()])
+        if new:
+            only_breaker = all(c == BREAKER for c, _ in new)
+            self.d.notifier.send("⛔ 자동 정지: 신규 매수를 멈췄습니다.\n사유: " + "; ".join(t for _, t in new) +
+                                 ("\n/resetpeak (PIN) 으로 기준을 다시 잡으면 재개됩니다." if only_breaker else
+                                  "\n확인 후 /resume (PIN) 으로 재개하세요."))
 
     def _budget_alert(self, now: datetime) -> None:
         state = self.d.budget.state(now)
@@ -283,7 +293,7 @@ class DailyCycle:
         trips = self._guards(session_date, now, pf, cfg)
         lim = check_daily_limits(self._recent_orders(now), {}, cfg.budget_usd, cfg.risk)
         if lim:
-            trips.append(lim.message)
+            trips.append(lim.message)  # AUTO
         if trips:
             self._pause(trips)
         cfg = d.runtime()

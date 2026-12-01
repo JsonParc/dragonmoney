@@ -134,7 +134,9 @@ class ModeState(BaseModel):
     broker: Literal["paper", "real"] = "paper"
     automation: Literal["semi", "auto"] = "semi"
     paused: bool = False            # /pause: new buys only
-    pause_reason: str | None = None
+    pause_reason: str | None = None  # display text: the reasons below joined
+    # each active pause reason under its own code (stockbot.pause); kept even when already paused
+    pause_reasons: dict[str, str] = Field(default_factory=dict)
     # /stop emergency halt: no debates, no LLM calls, no buys, no ordinary sells. Forced stop-loss sells (and an
     # explicit /liquidate) still run. Cleared only by /resume (PIN).
     halted: bool = False

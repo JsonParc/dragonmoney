@@ -38,6 +38,7 @@ from stockbot.broker.live_gate import LIVE_ENV, LOSS_REASON, LiveGate, daily_los
 from stockbot.config import trading_halted
 from stockbot.models import OrderRow
 from stockbot.orders_store import aware_utc, row_from_intent
+from stockbot.pause import KIS_CONN, KIS_ERRORS, KIS_FOREIGN, add_pause
 from stockbot.risk.guards import FillRecord
 from stockbot.risk.hard_limits import HardLimits, check_hard_limits, today_buy_usd, usd
 from stockbot.risk.portfolio import PositionView
@@ -544,7 +545,7 @@ class SwitchingBroker:
                               f"⛔ {CONN_REASON} ({'인증' if guard == 'KIS_AUTH' else '응답 형식'}): {detail}\n"
                               f"신규 매수를 멈췄습니다. 확인 후 /resume (PIN)")
         elif n >= MAX_CONSECUTIVE_ERRORS:
-            self._pause_alert(f"{ERRORS_REASON}: {detail}",
+            self._pause_alert(f"{ERRORS_REASON}: {detail}", code=KIS_ERRORS, text=
                               f"⛔ 실전 API 오류가 연속 {MAX_CONSECUTIVE_ERRORS}회 났습니다: {detail}\n"
                               f"신규 매수를 멈췄습니다. 확인 후 /resume (PIN)")
 
@@ -590,13 +591,10 @@ class SwitchingBroker:
             return False
         return had
 
-    def _pause(self, reason: str) -> None:
-        """Pause new buys (persisted) unless already paused; an existing pause reason is kept."""
+    def _pause(self, code: str, reason: str) -> None:
+        """Pause new buys (persisted) for this reason code, next to any other active reason (Codex §7.12)."""
         try:
-            cfg = self._runtime()
-            if not cfg.mode.paused:
-                cfg.mode.paused, cfg.mode.pause_reason = True, reason
-                self._deps.save_runtime(cfg)
+            add_pause(self._deps, code, reason)
         except Exception as e:
             log.error(redact(f"live pause failed: {type(e).__name__}: {e}"))
 
@@ -607,8 +605,8 @@ class SwitchingBroker:
             log.warning(redact(f"live alert failed: {type(e).__name__}"))
             return False
 
-    def _pause_alert(self, reason: str, text: str) -> None:
-        self._pause(_short(reason))
+    def _pause_alert(self, reason: str, text: str, code: str = KIS_CONN) -> None:
+        self._pause(code, _short(reason))
         self._send(text)
 
     def _alert_once(self, key, text: str) -> None:
@@ -864,7 +862,7 @@ class SwitchingBroker:
             s.commit()
         if not unacked:
             return
-        self._pause(FOREIGN_REASON)
+        self._pause(KIS_FOREIGN, FOREIGN_REASON)
         if keys != prev:
             text = ("⛔ 실계좌에 봇이 모르는 보유/주문이 있어 신규 매수를 멈췄습니다. 봇은 이것들을 건드리지 않습니다.\n"
                     + "\n".join(f"- {label}" for _, _, label in unacked)

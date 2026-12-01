@@ -17,7 +17,7 @@ from stockbot.market_calendar import next_trading_day
 from stockbot.risk.hard_limits import SESSION_MARGIN, HardLimits, usd
 from stockbot.secrets_filter import redact
 from stockbot.settings_store import get_kv, set_kv
-from stockbot.telegram.commands import set_paused
+from stockbot.pause import DAILY_LOSS, add_pause
 
 log = logging.getLogger(__name__)
 
@@ -195,11 +195,9 @@ def daily_loss_guard(deps, broker, now: datetime) -> bool:
             return False
         text = (f"⛔ {LOSS_REASON}: 시작 {usd(start)} → 현재 {usd(equity)} (손실 {usd(loss)}, 한도 {usd(cap)}).\n"
                 f"신규 매수를 멈췄습니다. 손절 매도는 계속합니다. 확인 후 /resume (PIN)")
-    was_paused = deps.runtime().mode.paused
-    if not was_paused:
-        set_paused(deps, True, LOSS_REASON)
+    newly = add_pause(deps, DAILY_LOSS, LOSS_REASON)  # recorded even when already paused for another reason
     if not alerted:
         _send_once(deps, text, LOSS_ALERT_KEY, session_date)
-    elif not was_paused and not noted:  # resumed, still over the cap: paused again
+    elif newly and not noted:  # resumed, still over the cap: paused again
         _send_once(deps, "⛔ " + REPAUSE_NOTE, REPAUSE_NOTE_KEY, session_date)
     return True
