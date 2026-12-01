@@ -1,6 +1,8 @@
 """Wire real implementations together."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from stockbot.config import RuntimeConfig, Settings
 from stockbot.db import init_db, make_engine, make_session_factory
 from stockbot.pipeline.deps import Deps
@@ -12,7 +14,9 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
     install_log_filter()
     for v in secret_values(settings):
         register_secret(v)
+    from stockbot.broker.live_gate import LiveGate
     from stockbot.broker.paper import PaperBroker
+    from stockbot.broker.switching import SwitchingBroker
     from stockbot.data.fundamentals import FinnhubFundamentals, FundamentalsStore, YFinanceFundamentals
     from stockbot.data.news import FinnhubSource, GoogleNewsSource, NewsStore, RssSource, SecEdgarSource, load_feeds
     from stockbot.data.prices import PriceStore, YFinanceFetcher
@@ -45,10 +49,18 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
     if settings.finnhub_key:
         sources.append(FinnhubSource(settings.finnhub_key))
     quote_fn = finnhub_quote_fn(settings.finnhub_key) if settings.finnhub_key else yfinance_quote_fn()
-    broker = PaperBroker(session_factory, quote_fn, initial_cash=runtime_cfg.budget_usd)
+    paper = PaperBroker(session_factory, quote_fn, initial_cash=runtime_cfg.budget_usd)
     approvals = ApprovalQueue(session_factory)
     notifier = (TelegramNotifier(settings.telegram_token, settings.telegram_chat_ids)
                 if settings.telegram_token and settings.telegram_chat_ids else ConsoleNotifier())
+    real_broker = build_live_broker(settings, session_factory, notifier)
+
+    def runtime_fn():
+        with session_factory() as s:
+            return load_runtime(s)
+
+    gate = LiveGate(settings, session_factory, runtime_fn, lambda: datetime.now(timezone.utc))
+    broker = SwitchingBroker(paper, real_broker, gate, runtime_fn, settings, session_factory, notifier=notifier)
     seats = [s.seat_id for s in DEFAULT_SEATS]
     deps = Deps(
         session_factory=session_factory, settings=settings, prices=PriceStore(session_factory, YFinanceFetcher()),
@@ -61,8 +73,29 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
         fundamentals=FundamentalsStore(session_factory, ([FinnhubFundamentals(settings.finnhub_key)]
                                                          if settings.finnhub_key else []) + [YFinanceFundamentals()]),
     )
+    deps.real_broker = real_broker
+    deps.live_gate = gate
     deps.backup = build_backup(deps, settings)
     return deps
+
+
+def build_live_broker(settings: Settings, session_factory, notifier):
+    """KisBroker on the LIVE server, only when all three live env values exist (else None)."""
+    import logging
+
+    from stockbot.broker.kis import KisBroker
+    from stockbot.broker.kis_client import KisClient
+    from stockbot.secrets_filter import redact
+
+    key, secret, account = settings.kis_live_app_key, settings.kis_live_app_secret, settings.kis_live_account
+    if not (key and secret and account):
+        return None
+    try:
+        client = KisClient("live", key, secret, account)
+    except ValueError as e:  # e.g. a malformed account number: no live broker, real mode stays refused
+        logging.getLogger(__name__).error(redact(f"KIS live client not created: {e}"))
+        return None
+    return KisBroker(client, session_factory, notifier, "kis_live")
 
 
 def build_backup(deps, settings: Settings):

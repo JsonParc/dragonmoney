@@ -19,7 +19,7 @@ class Deps:
     verifier: Any          # NewsVerifier
     engine: Any            # DebateEngine
     scoreboard: Any        # Scoreboard
-    broker: Any            # Broker (PaperBroker)
+    broker: Any            # Broker (SwitchingBroker in the app: paper or live by runtime mode)
     executor: Any          # Executor
     approvals: Any         # ApprovalQueue
     notifier: Any          # Notifier
@@ -31,6 +31,8 @@ class Deps:
     backup: Any = None     # BackupService
     router: Any = None     # LLMRouter (reports / Q&A)
     fundamentals: Any = None  # FundamentalsStore
+    real_broker: Any = None   # KisBroker for the live account (only when all live KIS env values exist)
+    live_gate: Any = None     # LiveGate (the live double lock)
 
     def runtime(self) -> RuntimeConfig:
         with self.session_factory() as s:

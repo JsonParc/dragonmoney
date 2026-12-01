@@ -46,8 +46,15 @@ def plan_jobs(kst_day: date, cfg: RuntimeConfig) -> list[ScheduledJob]:
 
 
 def catch_up(deps, cycle, now: datetime) -> list[tuple[str, date]]:
-    """Run jobs missed while the PC was asleep / the process was down."""
+    """Run jobs missed while the PC was asleep / the process was down.
+
+    Real mode: the account is synced first (spec 5.6). A failed sync pauses buys and keeps the live
+    gate closed, so the jobs below cannot send a live order."""
     ran: list[tuple[str, date]] = []
+    is_real = getattr(deps.broker, "is_real", None)
+    if callable(is_real) and is_real():
+        deps.broker.sync(now)
+        ran.append(("live_sync", now.astimezone(KST).date()))
     today = now.astimezone(KST).date()
     latest = None
     for k in range(7):

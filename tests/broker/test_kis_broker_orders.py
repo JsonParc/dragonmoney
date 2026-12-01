@@ -649,6 +649,20 @@ def test_ccnl_failure_raises_and_changes_nothing(session_factory):
     assert row_of(session_factory).status == "open"
 
 
+def test_unknown_rows_keep_their_recorded_fills(session_factory):
+    # a partly filled order that later went 'unknown' still counts for churn and consecutive-loss checks
+    b, fake, _ = make(session_factory)
+    with session_factory() as s:
+        for key, side, pnl in (("u_buy", "buy", None), ("u_sell", "sell", -7.5)):
+            r = row_from_intent(intent(key=key, side=side, qty=3), "unknown", False, "kis_mock")
+            r.fill_qty, r.fill_price, r.realized_pnl, r.filled_at = 1, 10.0, pnl, NOW.replace(tzinfo=None)
+            s.add(r)
+        s.commit()
+    fills = b.fills_since(NOW - timedelta(days=1))
+    assert sorted((f.side, f.qty) for f in fills) == [("buy", 1), ("sell", 1)]
+    assert b.realized_pnls() == [pytest.approx(-7.5)]
+
+
 def test_reads_only_this_broker(session_factory):
     b, fake, _ = make(session_factory)
     with session_factory() as s:

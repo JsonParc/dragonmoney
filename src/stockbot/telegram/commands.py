@@ -4,7 +4,7 @@ from __future__ import annotations
 import hmac
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import select
 
@@ -122,13 +122,52 @@ def set_budget(deps, amount: float) -> None:
     deps.save_runtime(cfg)
 
 
-def set_broker_mode(deps, value: str) -> tuple[bool, str]:
-    if value == "real" and getattr(deps, "real_broker", None) is None:
-        return False, "실전 브로커가 아직 설정되지 않았습니다 (관리페이지에서 KIS 키 입력·연결 테스트 후 가능)."
+def live_mode_problems(deps, now: datetime) -> list[str]:
+    """What is missing before /mode real may switch (spec 5.3). Empty = allowed."""
+    from stockbot.broker.live_gate import check_record_problem
+    from stockbot.risk.hard_limits import HardLimits
+
+    out = []
+    if getattr(deps, "real_broker", None) is None:
+        out.append("실전 브로커가 아직 설정되지 않았습니다 (KIS 실전 키·시크릿·계좌 환경변수 필요)")
+    if getattr(deps.settings, "live_trading_enabled", False) is not True:
+        out.append("STOCKBOT_LIVE_TRADING_ENABLED 꺼짐 (Render 환경변수에서 켜야 함)")
+    check = check_record_problem(deps.session_factory, now)
+    if check:
+        out.append(f"24시간 안의 실전 연결 테스트 통과 기록 필요 — {check}")
+    missing = HardLimits.from_settings(deps.settings).missing()
+    if missing:
+        out.append("하드 리밋 환경변수 미설정: " + ", ".join(missing))
+    return out
+
+
+def set_broker_mode(deps, value: str, now: datetime | None = None) -> tuple[bool, str]:
+    now = now or datetime.now(timezone.utc)
+    if value == "real":
+        problems = live_mode_problems(deps, now)
+        if problems:
+            return False, "실전으로 전환할 수 없습니다:\n" + "\n".join(f"- {p}" for p in problems)
+    from stockbot.settings_store import get_kv, set_kv
+
     cfg = deps.runtime()
+    with deps.session_factory() as s:
+        no_since = get_kv(s, "live_since") is None
+    # the switch time moves only when turning real on (or when it was never recorded): asking again while
+    # already real must not invalidate orders staged since
+    switching_on = value == "real" and (cfg.mode.broker != "real" or no_since)
     cfg.mode.broker = value
     deps.save_runtime(cfg)
-    return True, f"브로커를 {'실전' if value == 'real' else '모의'}로 전환했습니다."
+    if not switching_on:
+        return True, f"브로커를 {'실전' if value == 'real' else '모의'}로 전환했습니다."
+    with deps.session_factory() as s:  # orders made before this moment are never sent live
+        set_kv(s, "live_since", now.isoformat())
+        s.commit()
+    msg = "브로커를 실전으로 전환했습니다. 이전에 만든 주문은 실전으로 보내지 않습니다."
+    sync = getattr(deps.broker, "sync", None)
+    if callable(sync):
+        msg += (" 계좌 동기화 완료." if sync(now) else
+                " 계좌 동기화 실패 — 동기화될 때까지 실전 주문을 하지 않습니다.")
+    return True, msg
 
 
 def decide_approval(deps, approval_id: int, approve: bool, now: datetime) -> str:
@@ -305,10 +344,15 @@ class CommandService:
             set_automation(self.d, "auto")
             return Reply("자동 모드를 켰습니다. 정해둔 한도 안에서 승인 없이 매수합니다.")
         if action == "resume":
+            from stockbot.broker.switching import acknowledge_unknown
+
             set_paused(self.d, False)
-            return Reply("재개했습니다.")
+            acked = acknowledge_unknown(self.d)
+            extra = (f"\n실계좌의 봇이 모르는 보유/주문({', '.join(acked)})은 확인한 것으로 보고 건드리지 않습니다."
+                     if acked else "")
+            return Reply("재개했습니다." + extra)
         if action == "mode":
-            return Reply(set_broker_mode(self.d, arg)[1])
+            return Reply(set_broker_mode(self.d, arg, now)[1])
         if action == "budget":
             set_budget(self.d, float(arg))
             return Reply(f"투입금 한도를 ${float(arg):,.0f}로 바꿨습니다.")

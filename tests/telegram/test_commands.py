@@ -103,6 +103,84 @@ def test_mode_real_without_broker(svc):
     assert "설정되지 않았습니다" in svc.handle_text(111, "1234", T).text
 
 
+def _live_ready(deps, enabled=True, check_age=timedelta(hours=1)):
+    from stockbot.config import Settings
+    from stockbot.settings_store import set_kv
+
+    deps.settings = Settings(_env_file=None, web_password="pw", pin="1234", secret_key="k", telegram_chat_ids=[111],
+                             live_trading_enabled=enabled, live_max_order_usd=100, live_max_daily_buy_usd=200,
+                             live_max_daily_loss_usd=30)
+    deps.real_broker = object()
+    with deps.session_factory() as s:
+        set_kv(s, "kis_check_ok", {"env": "kis_live", "at": (T - check_age).isoformat()})
+        s.commit()
+    return CommandService(deps, deps.settings)
+
+
+def _kv(deps, key):
+    from stockbot.settings_store import get_kv
+
+    with deps.session_factory() as s:
+        return get_kv(s, key)
+
+
+def test_mode_real_refused_without_env_flag(deps):
+    svc = _live_ready(deps, enabled=False)
+    svc.handle_text(111, "/mode real", T)
+    text = svc.handle_text(111, "1234", T).text
+    assert "STOCKBOT_LIVE_TRADING_ENABLED" in text
+    assert mode(deps).broker == "paper" and _kv(deps, "live_since") is None
+
+
+def test_mode_real_refused_without_fresh_check(deps):
+    svc = _live_ready(deps, check_age=timedelta(hours=25))
+    svc.handle_text(111, "/mode real", T)
+    text = svc.handle_text(111, "1234", T).text
+    assert "연결 테스트" in text and "STOCKBOT_LIVE_TRADING_ENABLED" not in text
+    assert mode(deps).broker == "paper"
+
+
+def test_mode_real_refused_lists_everything_missing(deps):
+    from stockbot.settings_store import set_kv
+
+    svc = _live_ready(deps, enabled=False)
+    deps.real_broker = None
+    with deps.session_factory() as s:
+        set_kv(s, "kis_check_ok", None)
+        s.commit()
+    svc.handle_text(111, "/mode real", T)
+    text = svc.handle_text(111, "1234", T).text
+    assert "설정되지 않았습니다" in text and "STOCKBOT_LIVE_TRADING_ENABLED" in text and "연결 테스트" in text
+
+
+def test_mode_real_allowed_with_pin_when_all_met(deps):
+    svc = _live_ready(deps)
+    svc.handle_text(111, "/mode real", T)
+    assert svc.handle_text(111, "0000", T).text.startswith("PIN이 틀렸")
+    assert mode(deps).broker == "paper"
+    svc.handle_text(111, "/mode real", T)
+    assert "실전" in svc.handle_text(111, "1234", T).text
+    assert mode(deps).broker == "real"
+    assert _kv(deps, "live_since") == T.isoformat()
+    # asking again while already real does not move the switch time (orders staged since stay valid)
+    svc.handle_text(111, "/mode real", T + timedelta(hours=1))
+    svc.handle_text(111, "1234", T + timedelta(hours=1))
+    assert _kv(deps, "live_since") == T.isoformat()
+
+
+def test_resume_acknowledges_current_unknown_holdings(svc, deps):
+    from stockbot.settings_store import set_kv
+
+    with deps.session_factory() as s:
+        set_kv(s, "kis_unknown_current", ["TSLA"])
+        s.commit()
+    svc.handle_text(111, "/stop", T)
+    svc.handle_text(111, "/resume", T)
+    assert "TSLA" in svc.handle_text(111, "1234", T).text
+    assert not mode(deps).paused
+    assert _kv(deps, "kis_ack_unknown") == ["TSLA"]
+
+
 def test_liquidate_needs_pin_and_confirm(svc, deps):
     hold(deps, "UP3", qty=3)
     svc.handle_text(111, "/liquidate", T)

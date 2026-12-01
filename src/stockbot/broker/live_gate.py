@@ -45,6 +45,10 @@ class LiveGate:
     def mark_synced(self) -> None:
         self._synced = True
 
+    def mark_unsynced(self) -> None:
+        """A failed account sync closes the gate again until the next good sync."""
+        self._synced = False
+
     @property
     def synced(self) -> bool:
         return self._synced
@@ -81,28 +85,35 @@ class LiveGate:
         return out
 
     def _check_problem(self, now: datetime) -> str | None:
+        return check_record_problem(self._sf, now)
+
+
+def check_record_problem(session_factory, now: datetime) -> str | None:
+    """Why the stored live connection test does not count (missing, other env, unreadable, older than
+    24 h, from the future), or None when it is a fresh kis_live pass."""
+    now = _aware(now)
+    try:
+        with session_factory() as s:
+            rec = get_kv(s, CHECK_KEY)
+    except Exception as e:
+        log.error(redact(f"live gate: check record read failed: {type(e).__name__}: {e}"))
+        return "연결 테스트 기록을 읽지 못함"
+    at = None
+    if isinstance(rec, dict) and isinstance(rec.get("at"), str):
         try:
-            with self._sf() as s:
-                rec = get_kv(s, CHECK_KEY)
-        except Exception as e:
-            log.error(redact(f"live gate: check record read failed: {type(e).__name__}: {e}"))
-            return "연결 테스트 기록을 읽지 못함"
-        at = None
-        if isinstance(rec, dict) and isinstance(rec.get("at"), str):
-            try:
-                at = _aware(datetime.fromisoformat(rec["at"]))
-            except ValueError:
-                at = None
-        if at is None:
-            return "연결 테스트 기록 없음 (/kischeck 필요)"
-        if rec.get("env") != LIVE_ENV:
-            return f"연결 테스트가 실전({LIVE_ENV}) 기록이 아님 (/kischeck 필요)"
-        age = now - at
-        if age < timedelta(0):
-            return "연결 테스트 시각이 현재보다 뒤임 (/kischeck 다시 필요)"
-        if age > CHECK_MAX_AGE:
-            return "연결 테스트가 24시간보다 오래됨 (/kischeck 다시 필요)"
-        return None
+            at = _aware(datetime.fromisoformat(rec["at"]))
+        except ValueError:
+            at = None
+    if at is None:
+        return "연결 테스트 기록 없음 (/kischeck 필요)"
+    if rec.get("env") != LIVE_ENV:
+        return f"연결 테스트가 실전({LIVE_ENV}) 기록이 아님 (/kischeck 필요)"
+    age = now - at
+    if age < timedelta(0):
+        return "연결 테스트 시각이 현재보다 뒤임 (/kischeck 다시 필요)"
+    if age > CHECK_MAX_AGE:
+        return "연결 테스트가 24시간보다 오래됨 (/kischeck 다시 필요)"
+    return None
 
 
 def _number(x) -> float | None:

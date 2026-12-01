@@ -17,6 +17,9 @@ from stockbot.signals.screener import screen
 from stockbot.data.universe import sector_of
 
 HISTORY_DAYS = 420
+# buy orders that are (or may be) on their way: live rows add sending/executing/unknown/cancelling
+PENDING_STATUSES = ("staged", "open", "sending", "executing", "unknown", "cancelling")
+RECENT_STATUSES = PENDING_STATUSES + ("filled",)
 
 
 class CycleReport(BaseModel):
@@ -97,10 +100,15 @@ class DailyCycle:
         with self.d.session_factory() as s:
             rows = s.execute(select(OrderRow).where(OrderRow.created_at >= naive_utc(now - timedelta(hours=24)),
                                                     OrderRow.side == "buy",
-                                                    OrderRow.status.in_(["staged", "filled", "open"]))).scalars().all()
+                                                    OrderRow.status.in_(RECENT_STATUSES + ("expired",)))).scalars().all()
             out = []
             for r in rows:
                 i = intent_from_row(r)
+                if r.status == "expired":  # a live day order closed with a remainder: only its filled part
+                    if not r.fill_qty:
+                        continue
+                    i.qty = r.fill_qty
+                    i.limit_price = r.fill_price or r.limit_price
                 if i.limit_price is None:
                     i.limit_price = r.fill_price
                 out.append(i)
@@ -123,8 +131,16 @@ class DailyCycle:
 
         with self.d.session_factory() as s:
             rows = s.execute(select(OrderRow).where(OrderRow.side == "buy",
-                                                    OrderRow.status.in_(["staged", "open"]))).scalars().all()
-            return [intent_from_row(r) for r in rows]
+                                                    OrderRow.status.in_(PENDING_STATUSES))).scalars().all()
+            out = []
+            for r in rows:
+                i = intent_from_row(r)
+                left = r.qty - (r.fill_qty or 0)  # a filled part is already a position
+                if left <= 0:
+                    continue
+                i.qty = left
+                out.append(i)
+            return out
 
     def _pause(self, reasons: list[str]) -> None:
         cfg = self.d.runtime()  # fresh: never undo a user change made meanwhile
@@ -147,8 +163,18 @@ class DailyCycle:
             extra = " — 유료 모델 호출을 멈추고 무료 모델만 씁니다." if state == "capped" else ""
             self.d.notifier.send(f"💸 이번 달 AI 비용 ${spend:.2f} / ${cap:.0f} ({spend / cap:.0%}){extra}")
 
+    def _live(self):
+        """The SwitchingBroker when the runtime mode is real, else None (paper: nothing changes)."""
+        b = self.d.broker
+        is_real = getattr(b, "is_real", None)
+        return b if callable(is_real) and is_real() else None
+
     def post_close(self, session_date: date, now: datetime) -> CycleReport:
         d, rep = self.d, CycleReport()
+        live = self._live()
+        if live is not None:  # finalise the session's live orders (day orders) before planning the next one
+            live.ensure_synced(now)
+            live.process_open_orders(now)
         cfg = d.runtime()
         held = list(d.broker.positions())
         self._refresh(session_date, now, held)
@@ -213,10 +239,16 @@ class DailyCycle:
     def pre_open(self, session_date: date, now: datetime) -> list[int]:
         from stockbot.pipeline.news_watch import NewsWatcher
 
+        live = self._live()
+        if live is not None:  # daily account sync + loss baseline (spec 5.6); failures pause inside
+            live.sync(now)
         return NewsWatcher(self.d).poll(now)
 
     def at_open(self, session_date: date, now: datetime, final: bool = False):
         d = self.d
+        live = self._live()
+        if live is not None:  # never trade live before this process synced the account
+            live.ensure_synced(now)
         cfg = d.runtime()
         pf = portfolio_view(d, PriceMarket(d.prices, session_date))
         allow = not cfg.mode.paused and not circuit_breaker_tripped(pf, cfg.risk)
@@ -226,7 +258,8 @@ class DailyCycle:
         bad = [r for r in results if r.guard == "BAD_QUOTE"]
         if bad:
             self._pause([f"시세 이상 ({', '.join(sorted({r.ticker for r in bad}))}): {bad[0].message}"])
-        waiting = [r for r in results if r.status == "deferred"]
+        # a live order whose answer was lost waits for reconciliation (already alerted): not a stale quote
+        waiting = [r for r in results if r.status == "deferred" and r.guard != "KIS_UNKNOWN"]
         if final and waiting:
             self._pause([f"시세 지연이 계속되어 주문 {len(waiting)}건 미체결 ({', '.join(sorted({r.ticker for r in waiting}))})"])
         filled = [r for r in results if r.status == "filled"]

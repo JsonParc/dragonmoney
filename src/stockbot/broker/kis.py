@@ -65,7 +65,8 @@ ORD_TZ = KST
 # ccnl date/time semantics are verified: a wrong miss would unblock a ticker while a real order exists.
 AUTO_CLOSE_UNMATCHED = False
 UNRESOLVED = ("open", "cancelling", "unknown")
-FILL_STATUSES = ("filled", "expired", "open", "cancelling")
+# statuses whose recorded fills count (an order that went 'unknown' after a partial fill keeps its fill_qty)
+FILL_STATUSES = ("filled", "expired", "open", "cancelling", "unknown")
 # KIS stamps ord_tmd with its own clock; allow a little skew against our send time
 SEND_TIME_TOLERANCE = timedelta(seconds=30)
 # ccnl may lag right after the close: wait a bit before declaring an unknown order "not received"
@@ -672,5 +673,5 @@ class KisBroker:
     def realized_pnls(self) -> list[float]:
         with self._session_factory() as s:
             return [p for p in s.execute(select(OrderRow.realized_pnl).where(
-                OrderRow.broker == self.name, OrderRow.side == "sell", OrderRow.status.in_(("filled", "expired")),
+                OrderRow.broker == self.name, OrderRow.side == "sell", OrderRow.status.in_(FILL_STATUSES),
                 OrderRow.realized_pnl.is_not(None)).order_by(OrderRow.filled_at, OrderRow.id)).scalars()]

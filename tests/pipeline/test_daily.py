@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from engine_helpers import SEAT_IDS, body
 from pipe_fakes import NOW, OPEN, SESSION, make_deps, staged_orders
@@ -79,6 +79,27 @@ def test_budget_alert_notifies_once():
     c.post_close(SESSION, NOW)
     c.post_close(SESSION, NOW + timedelta(hours=1))
     assert sum("AI 비용" in m.text for m in deps.notifier.messages) == 1
+
+
+def test_exposure_counts_live_orders_in_flight():
+    deps = make_deps()
+    created = (NOW - timedelta(hours=1)).astimezone(timezone.utc).replace(tzinfo=None)
+    rows = [("sending", 1, None, None), ("executing", 1, None, None), ("unknown", 2, None, None),
+            ("cancelling", 3, 1, 10.0), ("open", 4, 3, 10.0), ("expired", 5, 2, 9.0), ("expired", 6, 0, None),
+            ("rejected", 7, None, None)]
+    with deps.session_factory() as s:
+        for k, (status, qty, fq, fp) in enumerate(rows):
+            s.add(OrderRow(idempotency_key=f"live{k}", ticker=f"T{k}", side="buy", qty=qty, kind="new_buy",
+                           limit_price=10.0, status=status, fill_qty=fq, fill_price=fp, created_at=created,
+                           broker="kis_live"))
+        s.commit()
+    c = DailyCycle(deps)
+    recent = {i.ticker: (i.qty, i.limit_price) for i in c._recent_orders(NOW)}
+    assert recent == {"T0": (1, 10.0), "T1": (1, 10.0), "T2": (2, 10.0), "T3": (3, 10.0), "T4": (4, 10.0),
+                      "T5": (2, 9.0)}                         # expired: only the filled part
+    pending = {i.ticker: i.qty for i in c._pending_buys()}
+    # in flight: the not-yet-filled part (the filled part is already a position)
+    assert pending == {"T0": 1, "T1": 1, "T2": 2, "T3": 2, "T4": 1}
 
 
 def test_price_failure_recorded_in_health():
