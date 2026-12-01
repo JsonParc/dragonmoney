@@ -236,12 +236,12 @@ class SwitchingBroker:
             s.commit()
         return peak
 
-    def bot_ledger_pnl(self, pos: dict[str, PositionView]) -> float:
+    def bot_ledger_pnl(self) -> float:
         """The bot's P&L from its OWN fill ledger (kis_live rows with fills): sell proceeds - buy costs + the value
-        of the shares the ledger says the bot still holds, priced from `pos` and capped at what KIS holds (shares
-        gone from the account count as lost). KIS average prices are never used, so the user's own buys of the
-        same ticker cannot dilute a bot loss (Codex §7.8 P1). Fees are not included. Raises ValueError when the
-        ledger cannot be read (a fill without a usable price, more sold than bought)."""
+        of the shares the ledger says the bot still holds, capped at what KIS holds (shares gone from the account
+        count as lost) and priced at the KIS balance's CURRENT price (now_pric2) read now. Never a KIS average
+        (Codex §7.8 P1, §7.10) and never the price store's closes, which may be old. Fees are not included.
+        Raises ValueError when the ledger or a needed current price cannot be read; KIS read errors propagate."""
         flow = 0.0
         net: dict[str, int] = defaultdict(int)
         with self._sf() as s:
@@ -252,22 +252,27 @@ class SwitchingBroker:
                 raise ValueError(f"봇 체결 기록에 체결가가 없음: {t} {side} {q}주")
             flow += q * p if side == "sell" else -q * p
             net[t] += q if side == "buy" else -q
+        held = self.live.positions() if any(n for n in net.values()) else {}
         value = 0.0
         for t, n in net.items():
             if n < 0:
                 raise ValueError(f"봇 체결 기록상 산 것보다 많이 팜: {t} {n}주")
-            p = pos.get(t)
-            if n and p is not None:
-                value += min(n, p.qty) * p.last_price
+            p = held.get(kis_symbol(t) or t)
+            q = min(n, p.qty) if p is not None else 0
+            if q <= 0:
+                continue
+            if not (isinstance(p.last_price, (int, float)) and math.isfinite(p.last_price) and p.last_price > 0):
+                raise ValueError(f"KIS 현재가가 없음: {t} ({p.last_price!r})")
+            value += q * p.last_price
         pnl = flow + value
         if not math.isfinite(pnl):
             raise ValueError("봇 손익이 숫자가 아님")
         return pnl
 
-    def live_drawdown(self, pos: dict[str, PositionView], budget: float) -> tuple[float, float] | None:
+    def live_drawdown(self, budget: float) -> tuple[float, float] | None:
         """Real mode: (drawdown equity, peak) on the bot's own money, else None (paper uses its own cash).
 
-        drawdown equity = budget + bot_ledger_pnl(pos). Deposits, withdrawals, dollar moves and the user's own
+        drawdown equity = budget + bot_ledger_pnl(). Deposits, withdrawals, dollar moves and the user's own
         buys change KIS cash and KIS averages but not this. The peak is stored as a P&L level (starts at 0 = the
         budget itself; only /resetpeak sets it lower), so a budget change never trips the breaker by itself.
         Never raises: an unreadable ledger or budget gives NaN, which the breaker treats as tripped (buys stop,
@@ -279,7 +284,7 @@ class SwitchingBroker:
             log.error(redact(f"drawdown: unusable budget {budget!r}"))
             return nan, nan
         try:
-            pnl = self.bot_ledger_pnl(pos)
+            pnl = self.bot_ledger_pnl()
             with self._sf() as s:
                 rec = get_kv(s, PEAK_PNL_KEY)
                 if isinstance(rec, (int, float)) and not isinstance(rec, bool) and math.isfinite(rec):
@@ -297,13 +302,13 @@ class SwitchingBroker:
     def reset_peak(self, pos: dict[str, PositionView], budget: float) -> tuple[float, float]:
         """/resetpeak (PIN): fix the drawdown peak at the level verified NOW (Codex §7.8: never deferred to a
         later check, which would absorb losses made in between). Returns (old peak, new peak) as money levels.
-        Raises ValueError when the level cannot be read or is not positive (re-basing there would switch the
-        breaker off)."""
+        Raises when the level cannot be read or is not positive (re-basing there would switch the breaker off).
+        `pos` (store-priced) is used in paper mode only; real mode prices at the KIS current price."""
         if not self.is_real():
             return self.paper.reset_peak(pos, budget)
         if not (isinstance(budget, (int, float)) and math.isfinite(budget) and budget > 0):
             raise ValueError(f"투입금 한도가 올바르지 않음: {budget!r}")
-        pnl = self.bot_ledger_pnl(pos)
+        pnl = self.bot_ledger_pnl()
         if not budget + pnl > 0:
             raise ValueError(f"봇 자본이 0 이하 ({usd(budget + pnl)})")
         with self._sf() as s:

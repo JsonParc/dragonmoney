@@ -54,7 +54,7 @@ def portfolio_view(deps, mkt) -> PortfolioView:
     pos = priced_positions(deps, mkt)
     cash = deps.broker.cash()
     basis = getattr(deps.broker, "live_drawdown", None)
-    dd = basis(pos, deps.runtime().budget_usd) if callable(basis) else None
+    dd = basis(deps.runtime().budget_usd) if callable(basis) else None
     if dd is not None:  # real mode: the breaker follows the bot's own money, not the account's cash (I1)
         dd_equity, peak = dd
         return PortfolioView(cash=cash, positions=pos, peak_equity=peak, dd_equity=dd_equity)

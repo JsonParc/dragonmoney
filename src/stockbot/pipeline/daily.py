@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from datetime import date, datetime, timedelta
 
@@ -111,7 +112,11 @@ class DailyCycle:
             if t:
                 trips.append(t.message)
         if circuit_breaker_tripped(pf, cfg.risk):
-            trips.append(f"서킷브레이커: {drawdown_text(pf)} (해제: /resetpeak 후 /resume, PIN)")
+            if math.isfinite(pf.drawdown_equity) and math.isfinite(pf.peak_equity):
+                trips.append(f"서킷브레이커: {drawdown_text(pf)} (해제: /resetpeak, PIN)")
+            else:  # unreadable basis: buys stay blocked each cycle (apply_risk / at_open) until it is readable
+                # again, but no persisted pause for what may be a one-off data gap
+                log.warning("drawdown basis unreadable: new buys blocked this cycle")
         return trips
 
     def _recent_orders(self, now: datetime) -> list:

@@ -444,10 +444,32 @@ def reset_peak(deps, now: datetime) -> str:
         return redact(f"고점 기준을 초기화하지 않았습니다: {e}\n"
                       "실전 차단기는 그대로 신규 매수를 막습니다. 봇 체결 기록(/orders)과 투입금 한도를 확인하세요.")
     log.warning(redact(f"drawdown peak re-based by the user (/resetpeak): {old!r} -> {new!r}"))
-    return (f"고점 대비 손실 기준(고점)을 {usd(old)} → {usd(new)} (지금 금액)으로 바꿨습니다.\n"
-            "실전 모드는 계좌 현금이 아니라 봇 자신의 돈(투입금 한도 + 봇 체결 기록의 손익) 기준입니다. "
-            "지금부터 다시 -20% 손실이 나면 또 멈춥니다.\n"
-            "일시정지는 그대로입니다. 확인 후 /resume (PIN)")
+    lines = [f"고점 대비 손실 기준(고점)을 {usd(old)} → {usd(new)} (지금 금액)으로 바꿨습니다.",
+             "실전 모드는 계좌 현금이 아니라 봇 자신의 돈(투입금 한도 + 봇 체결 기록의 손익, KIS 현재가) 기준입니다. "
+             "지금부터 다시 -20% 손실이 나면 또 멈춥니다."]
+    lines.append(_lift_breaker_pause(deps))
+    return "\n".join(lines)
+
+
+def _lift_breaker_pause(deps) -> str:
+    """After a /resetpeak (already PIN-checked): a pause whose ONLY reason is the drawdown breaker is lifted too,
+    so one command does the job. Any other or additional reason, or an emergency stop, keeps it (/resume)."""
+    from stockbot.config import trading_halted
+    from stockbot.telegram.commands import set_paused
+
+    try:
+        m = deps.runtime().mode
+        reason = m.pause_reason or ""
+        if not m.paused:
+            return "신규 매수 일시정지는 걸려 있지 않습니다."
+        if trading_halted(m) or not reason.startswith("서킷브레이커") or ";" in reason:
+            return f"일시정지는 그대로입니다 ({reason or '사유 없음'}). 확인 후 /resume (PIN)"
+        set_paused(deps, False)
+    except Exception as e:  # noqa: BLE001 - the new peak is stored; only the pause stays
+        log.warning(redact(f"/resetpeak: pause not lifted: {type(e).__name__}: {e}"))
+        return "일시정지를 풀지 못했습니다. /resume (PIN)"
+    log.warning("drawdown-breaker pause lifted by /resetpeak")
+    return "서킷브레이커로 멈췄던 신규 매수를 다시 허용합니다 (/resume 불필요)."
 
 
 # ------------------------------------------------------------------ /resetloss
