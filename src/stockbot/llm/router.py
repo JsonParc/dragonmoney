@@ -57,6 +57,8 @@ class LLMRouter:
             raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (AI 호출 안 함)")
         errors: list[str] = []
         for client in self.chains.get(seat_id, []):
+            if self._blocked():  # again before every provider attempt: /stop may land mid-chain
+                raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (남은 AI 호출 중단)")
             if not self.budget.allow(client, now):
                 errors.append(f"{client.provider}: budget")
                 continue

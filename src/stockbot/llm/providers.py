@@ -17,7 +17,7 @@ class OpenAICompatClient:
         import openai
 
         self.provider, self.model, self.is_free, self.supports_image = provider, model, is_free, supports_image
-        self._client = openai.OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=1)
+        self._client = openai.OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
 
     def complete(self, req: LLMRequest) -> LLMResponse:
         import openai
@@ -58,7 +58,7 @@ class AnthropicClient:
         import anthropic
 
         self.model = model
-        self._client = anthropic.Anthropic(api_key=api_key, timeout=timeout, max_retries=1)
+        self._client = anthropic.Anthropic(api_key=api_key, timeout=timeout, max_retries=0)
 
     def complete(self, req: LLMRequest) -> LLMResponse:
         import anthropic
