@@ -13,7 +13,7 @@ Codex는 코드 검토를 맡으며, 검토를 시작할 때 이 파일부터 �
   구현 계획 `docs/superpowers/plans/2026-11-30-kis-live-broker.md`, 채점 이력 `docs/scoring-changelog.md`,
   WUGA 명칭 `docs/wuga-naming.md`.
 
-마지막 갱신: 2026-12-02 (C40: Codex §7.20 반영, §7.21)
+마지막 갱신: 2026-12-02 (C41: Groq 모델 교체, §7.23)
 
 ---
 
@@ -79,6 +79,7 @@ Codex는 코드 검토를 맡으며, 검토를 시작할 때 이 파일부터 �
 | C38 | 비용 통제 정책 확정: 유료 기본 꺼짐(선택 좌석만 무료 실패 시 대체, 모든 호출 공통 예산) · 하루 5,000원 · 월 160,000원 · 호출당 500원 · 누적 100만원(월 초기화 없음, 상향은 PIN) · 환율 1,500원 · 잠금 중 일반 매도 허용, 유료 AI·신규/추가/재매수 차단, `/stop` 중엔 강제 손절·`/liquidate`만 · 드라이브 체크포인트 없음, DB 밖 복원 감지 유지 · 콘솔은 실제 차단 설정 확인 · 서버 전체 복원 후 비용 기록 확인 전 유료 호출 잠금 | ✅ 정책 / ✅ 1단계 구현 / ⏳ 재검토 | 계획 문서 §9, 구현 `56ca511`·`a338681`, 798개 통과. §7.17 |
 | C39 | §7.18 5건·추가 조건 반영. 결정: 미확인 무료 키 = 유료 취급(키 식별값에 묶음), 재시작마다 유료 AI만 확인 전 잠금 | ✅ 코드 / ⏳ 재검토 | `cf44540`, 829개 통과. §7.19. Groq 모델 종료 → 교체 결정 대기 |
 | C40 | §7.20 R6(재시작 후 콘솔 금액 보정 경로)·R7(외부 기록 동시 쓰기) 수정 후 재검토. Groq 교체안은 현재 지원 확인 후 재제시 | ✅ 코드 / ⏳ 재검토 · Groq 교체 결정 대기 | `7884e8b`, 836개 통과. §7.21 |
+| C41 | groq → gpt-oss-120b, groq_alt → gpt-oss-20b, groq_vision은 기본 경로 제외(이미지는 Gemini), 차트팀 텍스트·수치 역할 유지, 무료 확인 전 차단 유지, 무료 한도는 키 확보 후 계정 화면 확인 | ✅ 코드 / ⏳ 실제 키 확인 | `2eaf30b`, 845개 통과. §7.23 |
 
 #### C24 상세 (Codex 요청을 확정 지시 / 설계 제안 / 미결정으로 구분)
 
@@ -135,7 +136,7 @@ Codex는 코드 검토를 맡으며, 검토를 시작할 때 이 파일부터 �
 
 ## 7. 현재 상태 (사용량 소진·중단 대비 고정 기록 — 매번 갱신)
 
-갱신: 2026-12-01 · **최신 작업 상태는 §7.21 (그 전 §7.5~§7.20) 참조.** 아래 §7.1~7.3은 Claude 최종 검토 당시 기록이다. 현재 수정 브랜치는 `fix/kis-review-recovery`, 시작점은 `bd06c08`이다. GitHub `main` 문서는 `932e62c`, 기존 구현 브랜치는 `bd06c08`까지 반영했다.
+갱신: 2026-12-01 · **최신 작업 상태는 §7.23 (그 전 §7.5~§7.22) 참조.** 아래 §7.1~7.3은 Claude 최종 검토 당시 기록이다. 현재 수정 브랜치는 `fix/kis-review-recovery`, 시작점은 `bd06c08`이다. GitHub `main` 문서는 `932e62c`, 기존 구현 브랜치는 `bd06c08`까지 반영했다.
 
 ### 7.1 구분해서 본 진행 상황
 | 구분 | 상태 |
@@ -457,3 +458,34 @@ Codex는 코드 검토를 맡으며, 검토를 시작할 때 이 파일부터 �
   - 이미지 입력: `qwen/qwen3.8-27b`(미리보기, 이미지당 2,048토큰, JSON 지원)뿐. `meta-models/muse-spark-open`은 제한 미리보기·기업 문의.
   - 무료 플랜 한도(추정, 페이지 표가 어느 플랜인지 명시 안 됨): gpt-oss-120b·20b·qwen3.8-27b 각각 분당 30회, 하루 1,000회, 분당 8,000토큰, 하루 200,000토큰.
   - 출처: https://console.groq.com/docs/models , https://console.groq.com/docs/deprecations , https://console.groq.com/docs/vision , https://console.groq.com/docs/structured-outputs , https://console.groq.com/docs/rate-limits
+
+### 7.22 C40 — R6·R7 독립 재검토 통과 (Codex, 2026-12-02)
+
+- 전체 테스트 독립 실행: **836 passed, 3 deselected (60.09초)**.
+- 대상: 코드 `7884e8b`, 기록 `1ff6664`. **R6·R7 수정 재검토 통과.** 이번 수정 범위에서 추가 차단 결함을 발견하지 않음. 실 API/청구 대조 및 무인 운영 준비 완료 판정과는 별개.
+- R6: 재시작 잠금만 있는 상태에서도 콘솔 금액으로 보정 가능. 기존 합계보다 작은 입력으로 합계가 감소하지 않으며 수동 비용 잠금은 유지됨. 실제 Telegram PIN 처리 경로의 테스트도 확인.
+- R7: DB 읽기부터 파일 교체까지 `_wm_lock`으로 직렬화되고, force 경로도 같은 잠금 적용. 임시 파일은 UUID로 분리. 단일 BudgetTracker 인스턴스 운영 범위에서 기존 경합 해결.
+- 검증: 독립 재현 사본 5건 + 경계 재현 2건 + `tests/llm/test_cost_review2.py` 7건 = **14 passed (5.07초)**. 원래 경합 재현은 새 잠금 하에서 10초 대기 예외가 파일 쓰기 함수에 잡혀 결과만 통과하는 약점이 있었음. `scratch/review_cost_c39_edges.py`를 새 writer도 별도 스레드로 실행하고 주 스레드가 정상 해제하는 방식으로 보완해, 타임아웃 없이 양쪽 쓰기를 완료시켜 검증했음.
+- 운영 코드·모델 설정 변경, commit/push/배포는 하지 않음. 개인 설계 문서는 수정하지 않음.
+
+**Groq 교체 검토 의견 (사용자 승인 아님)**
+- 텍스트 `groq` → `openai/gpt-oss-120b`, `groq_alt` → `openai/gpt-oss-20b` 제안은 타당. 공식 현재 모델 표에 둘 다 production으로 등록. 같은 계열 두 모델은 독립된 두 계열로 해석하지 말고 제공사/실제 모델을 분석 기록에 남길 것.
+- 장기간 무인 운영에서는 preview `qwen/qwen3.8-27b`를 기본 경로에서 제외하는 쪽을 권고. 공식 모델 표는 preview를 평가용으로 설명하며 production 사용을 권하지 않음. 모의 평가용 선택지는 별도로 둘 수 있으나 자동으로 켜지 않게 할 것. 이미지 분석은 지원 확인된 Gemini 경로를 유지하고, 이미지 분석 실패를 정상 분석 완료로 기록하지 말 것. 텍스트 지표 분석 역할 전체를 삭제하라는 뜻은 아님.
+- 한도 수치는 확정 무료 약정으로 쓰지 말 것. 공식 문서에 해당 세 모델 30 RPM / 1K RPD / 8K TPM / 200K TPD가 보이지만 플랜 설명과 탭의 관계가 불명확하며, 문서 자체도 조직 계정의 Limits가 정확한 값이라고 명시. API 키 확보 시 계정 한도·이미지/JSON 응답·추론 출력 형식을 확인. 무료 확인 전 호출 차단 정책 유지.
+- 2026-12-02 공식 확인: https://console.groq.com/docs/models , https://console.groq.com/docs/vision , https://console.groq.com/docs/rate-limits . '현재 종료 공지 없음'은 향후 서비스 유지 보장이 아님.
+
+### 7.23 C41 — Groq 모델 교체 (Claude, 2026-12-02)
+
+- **사용자 명령 C41 (Codex 권고 그대로 승인):** groq는 `openai/gpt-oss-120b`, groq_alt는 `openai/gpt-oss-20b`로 교체. groq_vision은 기본 호출 경로에서 빼고 이미지 분석은 Gemini 유지. 차트팀의 텍스트·수치 분석 역할은 그대로. 무료 확인 전 호출 차단 유지. 무료 한도는 키 확보 후 계정 화면에서 확인. 변경·검증을 명령 기록에 남길 것.
+- 코드 커밋 `2eaf30b` (브랜치 `fix/kis-live-gates`, push·병합·배포 안 함). 검증: 전체 **845 passed, 3 deselected**. 새 테스트 `tests/llm/test_model_defaults.py` 9개 (수정 전 3개 실패 확인: 모델 이름, 체인의 groq_vision 2곳).
+
+| 항목 | 변경 |
+|---|---|
+| 기본 모델 | `groq`: `llama-3.3-70b-versatile` → `openai/gpt-oss-120b`, `groq_alt`: `qwen/qwen3-32b` → `openai/gpt-oss-20b` (`pricing.py` `DEFAULT_MODELS`, 환경변수로 바꿀 수 있음은 그대로) |
+| 좌석 체인 | `chart_trend`: `gemini, groq_vision, groq` → `gemini, groq` / `chart_candle`: `groq_vision, gemini, groq` → `gemini, groq` (최소 변경: groq_vision만 뺌). 나머지 좌석 체인은 그대로 |
+| 이미지 | 두 차트 좌석의 이미지는 Gemini가 받는다. Gemini가 실패해 groq로 넘어가면 라우터가 이미지를 빼고 텍스트·수치(지표·패턴·회귀 요약)로 판단 — 역할 유지 (`test_a_text_model_gets_the_chart_seat_request_without_the_image`) |
+| groq_vision | 모델 id는 남겨 두되 기본 체인에서 제외. 좌석 설정에서 직접 지정할 때만 사용 (`.env.example` 주석) |
+| 비용 정책 | 그대로: 무료 확인(키에 묶임) 전에는 Groq를 호출하지 않음, Groq는 비용이 있는 호출 불가 (출력 상한 미보장) — `test_an_unverified_groq_key_is_still_not_called` |
+
+- **영향 (Claude 판단, 확인 필요):** 차트팀 두 좌석이 모두 Gemini를 1순위로 써서 좌석 간 제공자 다양성이 줄었다 (이전엔 candle이 groq_vision 1순위). gpt-oss는 추론 모델이라 `max_tokens`(기본 800)를 추론 토큰이 먼저 쓰면 답이 짧거나 비어 JSON 재요청·다음 제공자로 넘어갈 수 있다 — 무료라 비용 영향은 없지만 실제 키로 응답 형식 확인 필요 (`reasoning_effort` 조정은 판단 방식 변경이라 하지 않음). 의견마다 모델명이 기록되므로 교체 전후 비교 가능.
+- **사용자 조치:** Groq 키 확보 후 계정 화면에서 무료 플랜과 모델별 한도 확인 → `/freeverify groq 근거` (PIN).
