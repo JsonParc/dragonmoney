@@ -27,7 +27,7 @@ from sqlalchemy.exc import IntegrityError
 
 from stockbot.broker.base import OrderResult, Quote
 from stockbot.broker.kis_client import (
-    KisApiError, KisAuthError, KisClient, KisError, KisRateLimited, KisSchemaError, KisTimeout,
+    KisApiError, KisAuthError, KisClient, KisError, KisRateLimited, KisSchemaError, KisTimeout, KisTransientError,
 )
 from stockbot.broker.kis_parse import (
     KisFill, parse_fills, parse_order_date, parse_order_odno, parse_positions, parse_quote, parse_usd_cash,
@@ -166,6 +166,8 @@ def _guard_for(e: BaseException) -> str:
         return "KIS_RATE"
     if isinstance(e, KisTimeout):
         return "KIS_TIMEOUT"
+    if isinstance(e, KisTransientError):
+        return "KIS_TRANSIENT"
     if isinstance(e, KisApiError):
         return "KIS_API"
     return "KIS_ERROR"
@@ -176,6 +178,7 @@ class CheckReport:
     ok: bool
     lines: list[str] = field(default_factory=list)
     at: datetime | None = None
+    error: Exception | None = None  # the KIS error that failed the check, if any
 
 
 def _utc_now() -> datetime:
@@ -259,7 +262,7 @@ class KisBroker:
             lines.append(f"AAPL 시세 ${q.price:,.2f}")
         except KisError as e:
             lines.append(redact(str(e)))
-            return CheckReport(ok=False, lines=lines, at=now)
+            return CheckReport(ok=False, lines=lines, at=now, error=e)
         with self._session_factory() as s:
             set_kv(s, "kis_check_ok", {"env": self.name, "at": now.isoformat()})
             s.commit()
@@ -452,6 +455,9 @@ class KisBroker:
             res = self._reject(oid, f"KIS 주문 거절 [{e.msg_cd}] {e.msg}", "KIS_API")
         except KisAuthError as e:  # explicit auth failure code: not accepted
             res = self._reject(oid, f"KIS 인증 오류로 주문 거절: {e}", "KIS_AUTH")
+        except KisTransientError as e:  # post() turns send-side trouble into KisTimeout: this one is the
+            # token lookup BEFORE the request, so nothing was sent
+            res = self._reject(oid, f"KIS 일시 오류로 주문 미전송: {e}", "KIS_TRANSIENT")
         except Exception as e:  # KisTimeout, rate limit, anything else: the outcome is unknown
             log.warning(redact(f"KIS order #{oid} outcome unknown: {type(e).__name__}: {e}"))
             res = self._finish(oid, status="unknown")

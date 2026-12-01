@@ -6,6 +6,7 @@ import pytest
 from kis_fake import FakeKis
 from stockbot.broker.kis_client import (
     LIVE_URL, MOCK_URL, KisApiError, KisAuthError, KisClient, KisRateLimited, KisSchemaError, KisTimeout,
+    KisTransientError,
 )
 from stockbot.secrets_filter import redact
 
@@ -59,10 +60,10 @@ def test_token_not_refreshed_well_before_expiry():
 
 def test_token_issue_never_more_than_once_per_minute():
     c, fake, clock, _ = make()
-    fake.token_fails = True
-    with pytest.raises(KisAuthError):
+    fake.token_fails = True  # 500: temporary trouble (I2), still at most one issuance a minute
+    with pytest.raises(KisTransientError):
         c.get(PATH, "TTTS3012R", {})
-    with pytest.raises(KisAuthError):
+    with pytest.raises(KisTransientError):
         c.get(PATH, "TTTS3012R", {})
     assert len(fake.token_calls) == 1
     clock.t += 61
@@ -246,13 +247,6 @@ def test_non_json_body_is_schema_error():
         c.get(PATH, "TTTS3012R", {})
 
 
-def test_http500_non_json_is_schema_error():
-    c, fake, *_ = make()
-    fake.fail_next(PATH, "http500")
-    with pytest.raises(KisSchemaError):
-        c.get(PATH, "TTTS3012R", {})
-
-
 def test_pacing_between_calls():
     c, fake, _, sleeps = make("mock")
     c.get(PATH, "TTTS3012R", {})
@@ -351,3 +345,85 @@ def test_concurrent_auth_errors_issue_at_most_one_new_token():
     [t.join(10) for t in ts]
     assert not errors
     assert fake.token_issues == 2
+
+
+# ---- I2: transient KIS trouble is not a schema/auth failure (final review I2) ----
+def test_http500_non_json_on_read_is_transient_after_retries():
+    from stockbot.broker.kis_client import KisTransientError
+    c, fake, _, sleeps = make()
+    fake.set("GET", PATH, status=500, text="Internal Server Error")
+    with pytest.raises(KisTransientError):
+        c.get(PATH, "TTTS3012R", {})
+    assert len(fake.calls_to(PATH)) == 3  # one call + two short retries
+    assert sleeps.count(1) >= 1
+
+
+def test_single_http500_on_read_is_retried_and_succeeds():
+    c, fake, *_ = make()
+    fake.fail_next(PATH, "http500")
+    assert c.get(PATH, "TTTS3012R", {})[0]["rt_cd"] == "0"
+    assert len(fake.calls_to(PATH)) == 2
+
+
+def test_single_read_timeout_is_retried_and_succeeds():
+    c, fake, *_ = make()
+    fake.fail_next(PATH, "timeout")
+    assert c.get(PATH, "TTTS3012R", {})[0]["rt_cd"] == "0"
+    assert len(fake.calls_to(PATH)) == 2
+
+
+def test_http502_json_without_rt_cd_on_read_is_transient():
+    from stockbot.broker.kis_client import KisTransientError
+    c, fake, *_ = make()
+    fake.set("GET", PATH, status=502, body={"error": "bad gateway"})
+    with pytest.raises(KisTransientError):
+        c.get(PATH, "TTTS3012R", {})
+
+
+def test_http200_html_on_read_stays_schema_error():
+    c, fake, *_ = make()
+    fake.set("GET", PATH, text="<html>changed</html>")
+    with pytest.raises(KisSchemaError):
+        c.get(PATH, "TTTS3012R", {})
+    assert len(fake.calls_to(PATH)) == 1  # not retried: the API itself looks different
+
+
+def test_post_is_never_retried_on_transient_trouble():
+    c, fake, *_ = make()
+    fake.set("POST", ORDER, status=503, text="Service Unavailable")
+    with pytest.raises(KisTimeout):
+        c.post(ORDER, "TTTT1002U", {})
+    assert len(fake.calls_to(ORDER)) == 1
+
+
+def test_token_service_down_is_transient_not_auth():
+    from stockbot.broker.kis_client import KisTransientError
+    c, fake, clock, _ = make()
+    fake.token_fails = True  # token endpoint answers 500
+    with pytest.raises(KisTransientError):
+        c.get(PATH, "TTTS3012R", {})
+    with pytest.raises(KisTransientError):  # inside the 60 s gap: still transient, no new token call
+        c.get(PATH, "TTTS3012R", {})
+    assert len(fake.token_calls) == 1
+
+
+def test_token_rejected_with_4xx_stays_auth_error():
+    c, fake, *_ = make()
+    fake._token = lambda request: httpx.Response(403, json={"error_code": "EGW00103"})  # noqa: SLF001
+    with pytest.raises(KisAuthError):
+        c.get(PATH, "TTTS3012R", {})
+
+
+def test_failed_refresh_keeps_a_still_valid_token():
+    c, fake, clock, _ = make()
+    c.get(PATH, "TTTS3012R", {})
+    old = fake.issued_token
+    clock.t = T0 + 86400 - 4 * 60   # inside the refresh margin, token still valid for 4 min
+    fake.token_fails = True
+    body, _ = c.get(PATH, "TTTS3012R", {})  # refresh fails, the old token is used
+    assert body["rt_cd"] == "0"
+    assert fake.calls_to(PATH)[-1].headers["authorization"] == f"Bearer {old}"
+    clock.t = T0 + 86400 + 1        # now really expired and the service is still down
+    from stockbot.broker.kis_client import KisTransientError
+    with pytest.raises(KisTransientError):
+        c.get(PATH, "TTTS3012R", {})

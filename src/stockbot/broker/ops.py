@@ -142,6 +142,14 @@ def kis_status_lines(deps, now: datetime) -> list[str]:
         reasons = gate.reasons(now, side="buy")
     except Exception as e:  # noqa: BLE001
         reasons = [redact(f"잠금 점검 실패: {type(e).__name__}: {e}")]
+    block = getattr(getattr(deps, "broker", None), "transient_block", None)
+    if callable(block):
+        try:
+            b = block()
+        except Exception:  # noqa: BLE001 - never raises
+            b = None
+        if b:
+            reasons.append(b)
     lines.append("실전 주문 잠금: 열림" if not reasons else "실전 주문 잠금: 닫힘 — " + "; ".join(reasons))
     lim = HardLimits.from_settings(s)
     if lim.complete:

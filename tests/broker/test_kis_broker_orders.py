@@ -297,9 +297,9 @@ def test_api_error_message_is_redacted(session_factory):
 
 def test_quote_failure_rejects_without_sending(session_factory):
     b, fake, _ = make(session_factory)
-    fake.fail_next(QUOTE_PATH, "http500")
+    fake.set("GET", QUOTE_PATH, status=500, text="Internal Server Error")  # lasting outage (one 500 is retried)
     res = b.place(intent(), NOW)
-    assert res.status == "rejected" and res.guard == "KIS_SCHEMA"
+    assert res.status == "rejected" and res.guard == "KIS_TRANSIENT"
     assert fake.calls_to(ORDER_PATH) == []
 
 
@@ -674,7 +674,8 @@ def test_failed_alert_is_retried(session_factory):
 def test_ccnl_failure_raises_and_changes_nothing(session_factory):
     b, fake, _ = make(session_factory)
     b.place(intent(), NOW)
-    fake.fail_next(CCNL_PATH, "http500")
+    for _ in range(3):  # one call + two retries all fail
+        fake.fail_next(CCNL_PATH, "http500")
     with pytest.raises(KisError):
         b.process_open_orders(NOW + timedelta(minutes=5))
     assert row_of(session_factory).status == "open"

@@ -369,8 +369,8 @@ def test_sync_marks_interrupted_sends_unknown():
 
 
 def test_sync_failure_pauses_and_keeps_gate_closed():
-    d, sw, fake = build()
-    fake.fail_next(BALANCE_PATH, "http500")
+    d, sw, fake = build()  # an API-shape failure (not temporary trouble, see test_live_transient.py)
+    fake.set("GET", BALANCE_PATH, body={"rt_cd": "0", "msg_cd": "x", "msg1": "ok", "output1": "garbage"})
     assert sw.sync(NOW) is False
     assert not sw.synced
     cfg = d.runtime()

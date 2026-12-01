@@ -231,7 +231,7 @@ def _live_left_behind(deps) -> str:
 def resume_trading(deps) -> list[str]:
     """/resume (PIN) from Telegram or the web: clear the pause AND the /stop halt, and acknowledge the foreign
     live holdings/orders found by the latest sync (at their current quantities). Returns what was acknowledged."""
-    from stockbot.broker.switching import acknowledge_unknown
+    from stockbot.broker.switching import acknowledge_unknown, clear_transient_block
 
     from stockbot.halt_latch import resume
     def clear():
@@ -240,6 +240,7 @@ def resume_trading(deps) -> list[str]:
         cfg.mode.halted, cfg.mode.halt_reason = False, None
         deps.save_runtime(cfg)
     resume(deps.session_factory, clear)
+    clear_transient_block(deps)
     return acknowledge_unknown(deps)
 
 

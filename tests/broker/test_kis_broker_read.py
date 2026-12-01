@@ -107,8 +107,9 @@ def test_balance_failure_raises_not_zero(session_factory):
     b.positions()
     b.cash()
     clock.t += 31
-    fake.fail_next(BALANCE_PATH, "http500")
-    fake.fail_next(PRESENT_PATH, "http500")
+    for _ in range(3):  # one call + two retries all fail
+        fake.fail_next(BALANCE_PATH, "http500")
+        fake.fail_next(PRESENT_PATH, "http500")
     with pytest.raises(KisError):
         b.positions()
     with pytest.raises(KisError):

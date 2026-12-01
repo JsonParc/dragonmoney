@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 
 from stockbot.broker.base import OrderResult, Quote
 from stockbot.broker.kis import UNRESOLVED, KisBroker, _guard_for, odno_of, odt_of
-from stockbot.broker.kis_client import KisError
+from stockbot.broker.kis_client import KisError, KisRateLimited, KisTimeout, KisTransientError
 from stockbot.broker.kis_symbols import kis_symbol
 from stockbot.broker.live_gate import LIVE_ENV, LOSS_REASON, LiveGate, daily_loss_guard, loss_session_date
 from stockbot.config import trading_halted
@@ -62,15 +62,21 @@ LEASE_REASON = "다른 인스턴스가 실전 주문 중 (직전 실행의 잠�
 NO_LEASE_REASON = "실전 주문 권한 없음 (계좌 동기화 필요)"
 UNSYNCED_REASON = "계좌 동기화 전"  # LiveGate's wording
 RESYNC_REASON = "계좌 동기화 전 (실전 재전환 후 아직 동기화 안 됨)"
-TRANSIENT_REASONS = {UNSYNCED_REASON, RESYNC_REASON, LEASE_REASON, NO_LEASE_REASON}
+# temporary KIS trouble (final review I2): blocks new live buys until the next good account sync, no PIN needed
+BLOCK_KEY = "kis_transient_block"
+BLOCK_REASON = "실전 API 일시 오류 (다음 계좌 동기화 성공 시 자동 해제)"
+TRANSIENT_REASONS = {UNSYNCED_REASON, RESYNC_REASON, LEASE_REASON, NO_LEASE_REASON, BLOCK_REASON}
 STALE_ROW_REASON = "실전 전환 전에 만든 주문"
 HALT_GUARD = "HALTED"
 HALT_REASON = "긴급 정지 중 (/stop): 강제 손절·전량 매도만 실행"
 # live buy orders whose unfilled part may still take KIS cash
 CASH_HOLDING_STATUSES = ("sending", "open", "cancelling", "unknown")
 # results/exceptions that count as a KIS API error; the first two pause at once (spec 5.7)
-ERROR_GUARDS = {"KIS_AUTH", "KIS_SCHEMA", "KIS_RATE", "KIS_TIMEOUT", "KIS_API", "KIS_ERROR", "KIS_UNKNOWN"}
+ERROR_GUARDS = {"KIS_AUTH", "KIS_SCHEMA", "KIS_RATE", "KIS_TIMEOUT", "KIS_TRANSIENT", "KIS_API", "KIS_ERROR",
+                "KIS_UNKNOWN"}
 PAUSE_GUARDS = {"KIS_AUTH", "KIS_SCHEMA"}
+# a streak made only of these blocks buys until the next good sync instead of pausing (PIN) them
+TRANSIENT_GUARDS = {"KIS_TRANSIENT", "KIS_TIMEOUT", "KIS_RATE"}
 MAX_CONSECUTIVE_ERRORS = 3
 RESYNC_GAP = timedelta(minutes=5)  # ensure_synced does not hammer KIS after a failed sync
 
@@ -86,6 +92,10 @@ def _parse_ts(v) -> datetime | None:
         return _aware(datetime.fromisoformat(v))
     except ValueError:
         return None
+
+
+def _is_transient(e: BaseException) -> bool:
+    return isinstance(e, (KisTransientError, KisRateLimited, KisTimeout))
 
 
 def _short(text: str, n: int = 200) -> str:
@@ -129,6 +139,8 @@ class SwitchingBroker:
         self.instance_id = instance_id or uuid.uuid4().hex
         self._deps = _DepsView(settings, session_factory, runtime_fn, self.notifier)
         self._errors = 0
+        self._streak_transient = True  # every error of the current streak was temporary trouble
+        self._block_mem = False        # the block could not be written to the DB: held in memory
         self._err_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._last_sync_try: datetime | None = None
@@ -160,10 +172,12 @@ class SwitchingBroker:
         if self.live is None:
             raise RuntimeError("실전 브로커(KIS 실전 환경변수)가 설정되지 않음")
         try:
-            return fn()
+            out = fn()
         except KisError as e:
             self._record_error(_guard_for(e), f"{type(e).__name__}: {e}")
             raise
+        self._reset_errors()  # 'consecutive' means consecutive: a good read ends the streak
+        return out
 
     def get_quote(self, ticker: str) -> Quote:
         if not self.is_real():
@@ -308,6 +322,10 @@ class SwitchingBroker:
 
     def _live_problems(self, intent: OrderIntent, now: datetime) -> list[str]:
         out = list(self.gate.reasons(now, side=intent.side))
+        if intent.side != "sell":
+            block = self.transient_block()
+            if block:
+                out.append(block)
         resync = self._sync_problem()
         if resync:
             out.append(resync)
@@ -351,6 +369,9 @@ class SwitchingBroker:
                     return "NOT_OWNED", (f"{intent.ticker}: 봇이 팔 수 있는 수량 {max(owned, 0)}주 < 매도 {intent.qty}주 "
                                          f"(직접 산 주식은 건드리지 않음)")
                 return None
+            block = self.transient_block()
+            if block:
+                return LIVE_LOCKED, block
             total = today_buy_usd(self._sf, live.name, loss_session_date(now))
             why = check_hard_limits(HardLimits.from_settings(self.settings), intent, price, total)
             if why:
@@ -418,15 +439,24 @@ class SwitchingBroker:
     def _reset_errors(self) -> None:
         with self._err_lock:
             self._errors = 0
+            self._streak_transient = True
 
     def _record_error(self, guard: str | None, message: str) -> None:
         with self._err_lock:
+            if self._errors == 0:
+                self._streak_transient = True
             self._errors += 1
-            n = self._errors
+            self._streak_transient = self._streak_transient and guard in TRANSIENT_GUARDS
+            n, only_transient = self._errors, self._streak_transient
             if guard in PAUSE_GUARDS or n >= MAX_CONSECUTIVE_ERRORS:
                 self._errors = 0
+                self._streak_transient = True
         detail = _short(f"[{guard}] {message}")
-        if guard in PAUSE_GUARDS:
+        if guard not in PAUSE_GUARDS and n >= MAX_CONSECUTIVE_ERRORS and only_transient:
+            self._set_block(detail, f"⚠️ 실전 API 일시 오류가 연속 {MAX_CONSECUTIVE_ERRORS}회 났습니다: {detail}\n"
+                                    f"신규 실전 매수를 잠시 막았습니다. 매도·손절은 계속합니다. 다음 계좌 동기화가 "
+                                    f"성공하면 자동으로 풀립니다 (PIN 불필요).")
+        elif guard in PAUSE_GUARDS:
             self._pause_alert(f"{CONN_REASON}: {detail}",
                               f"⛔ {CONN_REASON} ({'인증' if guard == 'KIS_AUTH' else '응답 형식'}): {detail}\n"
                               f"신규 매수를 멈췄습니다. 확인 후 /resume (PIN)")
@@ -434,6 +464,48 @@ class SwitchingBroker:
             self._pause_alert(f"{ERRORS_REASON}: {detail}",
                               f"⛔ 실전 API 오류가 연속 {MAX_CONSECUTIVE_ERRORS}회 났습니다: {detail}\n"
                               f"신규 매수를 멈췄습니다. 확인 후 /resume (PIN)")
+
+    # ------------------------------------------------------------ temporary-trouble block (I2)
+    def transient_block(self) -> str | None:
+        """BLOCK_REASON while a temporary-trouble block is set; any stored value (even unreadable) or a read
+        failure counts as blocked (fail closed). Only a good sync or /resume clears it."""
+        if self._block_mem:
+            return BLOCK_REASON
+        try:
+            with self._sf() as s:
+                v = get_kv(s, BLOCK_KEY)
+        except Exception:  # noqa: BLE001
+            return BLOCK_REASON
+        return None if v is None else BLOCK_REASON
+
+    def _set_block(self, detail: str, text: str) -> None:
+        """Block new live buys until the next good sync; alert only when the block is new."""
+        try:
+            with self._sf() as s:
+                was = get_kv(s, BLOCK_KEY)
+                set_kv(s, BLOCK_KEY, {"at": datetime.now(timezone.utc).isoformat(), "detail": detail})
+                s.commit()
+        except Exception as e:  # noqa: BLE001 - still blocked in this process
+            log.error(redact(f"live block write failed: {type(e).__name__}: {e}"))
+            was, self._block_mem = None, True
+        if was is None:
+            self._send(text)
+
+    def _clear_block(self) -> bool:
+        """After a good sync. True when a block was lifted."""
+        had = self._block_mem
+        self._block_mem = False
+        try:
+            with self._sf() as s:
+                if get_kv(s, BLOCK_KEY) is not None:
+                    set_kv(s, BLOCK_KEY, None)
+                    s.commit()
+                    had = True
+        except Exception as e:  # noqa: BLE001 - the block stays; the next sync tries again
+            log.error(redact(f"live block clear failed: {type(e).__name__}: {e}"))
+            self._block_mem = True
+            return False
+        return had
 
     def _pause(self, reason: str) -> None:
         """Pause new buys (persisted) unless already paused; an existing pause reason is kept."""
@@ -492,9 +564,12 @@ class SwitchingBroker:
 
     # ------------------------------------------------------------ sync
     def ensure_synced(self, now: datetime) -> bool:
-        """Sync if real mode and this process has not synced yet (at most once per RESYNC_GAP)."""
-        if not self.is_real() or self.gate.synced:
+        """Sync if real mode and this process has not synced yet, or a temporary-trouble block waits for a
+        good sync (at most once per RESYNC_GAP)."""
+        if not self.is_real():
             return self.gate.synced
+        if self.gate.synced and self.transient_block() is None:
+            return True
         last = self._last_sync_try
         if last is not None and abs(_aware(now) - last) < RESYNC_GAP:
             return False
@@ -528,6 +603,8 @@ class SwitchingBroker:
                 live.cash()
                 rep = live.check(now)
                 if not rep.ok:
+                    if rep.error is not None and _is_transient(rep.error):
+                        raise rep.error
                     raise KisError("연결 테스트 실패: " + " / ".join(rep.lines))
                 self._apply_foreign(self._foreign_state(now, kis_pos))  # pauses buys + alerts when found
                 if not self._lease_free(now):  # taken by another process meanwhile
@@ -537,6 +614,11 @@ class SwitchingBroker:
                 self.gate.mark_unsynced()
                 detail = _short(f"{type(e).__name__}: {e}")
                 log.error(f"live sync failed: {detail}")
+                if _is_transient(e):  # temporary trouble: the gate stays closed, no PIN pause
+                    self._set_block(detail, f"⚠️ 실전 계좌 동기화 일시 실패 (KIS 일시 오류): {detail}\n"
+                                            f"동기화될 때까지 실전 주문을 하지 않고, 몇 분 뒤 다시 시도합니다. "
+                                            f"성공하면 자동으로 풀립니다 (PIN 불필요).")
+                    return False
                 self._pause_alert(f"{CONN_REASON}: {detail}",
                                   f"⛔ 실전 계좌 동기화 실패 — 신규 매수를 멈췄고 동기화될 때까지 실전 주문을 하지 않습니다.\n"
                                   f"{detail}\n확인 후 /resume (PIN)")
@@ -544,6 +626,8 @@ class SwitchingBroker:
             self._synced_since = since
             self.gate.mark_synced()
             self._reset_errors()
+            if self._clear_block():
+                self._send("✅ 실전 계좌 동기화 성공 — KIS 일시 오류로 막았던 신규 실전 매수를 다시 허용합니다 (해제).")
             try:
                 daily_loss_guard(self._deps, live, now)
             except Exception as e:
@@ -715,6 +799,14 @@ def read_acks(v) -> dict[str, int]:
         return {}
     return {k: int(q) for k, q in v.items()
             if isinstance(k, str) and isinstance(q, int) and not isinstance(q, bool) and q > 0}
+
+
+def clear_transient_block(deps) -> None:
+    """/resume (PIN): the user also lifts a temporary-trouble block (the next sync would anyway)."""
+    with deps.session_factory() as s:
+        if get_kv(s, BLOCK_KEY) is not None:
+            set_kv(s, BLOCK_KEY, None)
+            s.commit()
 
 
 def acknowledge_unknown(deps) -> list[str]:
