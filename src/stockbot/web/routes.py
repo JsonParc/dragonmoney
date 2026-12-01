@@ -150,15 +150,19 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
         merged = _deep_merge(cur.model_dump(mode="json"), body)
         mm = merged.get("mode", {})
         reasons = pause_reasons(cur.mode)  # independent reasons (Codex §7.12): never edited raw from the web
-        if mm.get("paused") is False:
+        # decided by what THIS request asks (`mode` = the body's), never by the merged state: a plain settings
+        # save while paused must not invent a user reason, and an explicit pause while already paused for
+        # another reason must still record one (Codex §7.14), like Telegram /pause
+        if mode.get("paused") is False:
             reasons = {}
-        elif mm.get("paused") is True and not cur.mode.paused:  # same as Telegram /pause
-            reasons[USER] = mm.get("pause_reason") or "웹에서 일시정지"
-        if mm.get("halted") is False:
+        elif mode.get("paused") is True:
+            reasons.setdefault(USER, mode.get("pause_reason") or "웹에서 일시정지")
+        if mode.get("halted") is False:
             mm["halt_reason"] = None
-        elif mm.get("halted") is True and not cur.mode.halted:  # same as Telegram /stop (set_halted)
-            mm["halt_reason"] = mm.get("halt_reason") or "웹에서 긴급 정지"
-            reasons.setdefault(HALT, mm["halt_reason"])
+        elif mode.get("halted") is True:  # same as Telegram /stop (set_halted)
+            if not cur.mode.halted:
+                mm["halt_reason"] = mode.get("halt_reason") or "웹에서 긴급 정지"
+            reasons.setdefault(HALT, mm.get("halt_reason") or "웹에서 긴급 정지")
         if "mode" in merged:
             mm["pause_reasons"], mm["paused"] = reasons, bool(reasons)
             mm["pause_reason"] = "; ".join(reasons.values()) if reasons else None

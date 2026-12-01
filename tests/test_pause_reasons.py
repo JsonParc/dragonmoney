@@ -216,3 +216,52 @@ def test_concurrent_add_and_resetpeak_never_lose_the_new_reason(tmp_path):
         t1.start(), t2.start(), t1.join(10), t2.join(10)
         m = d.runtime().mode
         assert m.paused and set(m.pause_reasons) == {"kis_conn"}
+
+
+# ------------------------------------------------------------------ Codex §7.14: the web pause path
+def _web(d):
+    from fastapi.testclient import TestClient
+    from stockbot.web.app import create_app
+    c = TestClient(create_app(d, d.settings, static_dir=None, now_fn=lambda: NOW))
+    assert c.post("/api/login", json={"password": "pw"}).status_code == 200
+    return c
+
+
+def test_web_pause_while_already_paused_by_the_breaker_survives_resetpeak():
+    d, sw, fake = build()
+    budget_with_loss(d)
+    breaker_pause(d)
+    c = _web(d)
+    assert c.patch("/api/settings", json={"mode": {"paused": True}}).status_code == 200
+    assert codes(d) == {BREAKER, "user"}
+    reset_peak(d, NOW)
+    m = d.runtime().mode
+    assert m.paused and codes(d) == {"user"} and m.pause_reason == "웹에서 일시정지"
+
+
+def test_web_pause_keeps_its_own_text_not_the_merged_one():
+    d, sw, fake = build()
+    breaker_pause(d)
+    c = _web(d)
+    c.patch("/api/settings", json={"mode": {"paused": True, "pause_reason": "점검"}})
+    assert d.runtime().mode.pause_reasons["user"] == "점검"
+
+
+def test_plain_web_settings_save_while_paused_adds_no_user_reason():
+    d, sw, fake = build()
+    budget_with_loss(d)
+    breaker_pause(d)
+    c = _web(d)
+    assert c.patch("/api/settings", json={"mode": {"automation": "semi"}}).status_code == 200
+    assert c.patch("/api/settings", json={"report_time_kst": d.runtime().report_time_kst}).status_code == 200
+    assert codes(d) == {BREAKER}
+    reset_peak(d, NOW)
+    assert not d.runtime().mode.paused and codes(d) == set()
+
+
+def test_web_save_cannot_overwrite_reasons_raw():
+    d, sw, fake = build()
+    breaker_pause(d)
+    c = _web(d)
+    c.patch("/api/settings", json={"mode": {"pause_reasons": {}}, "pin": "1234"})
+    assert codes(d) == {BREAKER}
