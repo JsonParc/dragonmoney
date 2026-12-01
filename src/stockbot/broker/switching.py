@@ -672,9 +672,11 @@ class SwitchingBroker:
                 elif r.status in ("unknown", "sending"):  # lost answer: KIS may list it without our odno
                     unlinked.add((kis_symbol(r.ticker), r.side, r.qty))
         for f in fills:
-            if f.is_amendment or (f.ord_dt, f.odno) in known or f.odno in known_undated:
+            if (f.ord_dt, f.odno) in known:
                 continue
-            if (f.ticker, f.side, f.ord_qty) in unlinked:
+            if f.is_amendment and f.original_odno and (f.ord_dt, f.original_odno) in known:
+                continue
+            if not f.is_amendment and (f.ticker, f.side, f.ord_qty) in unlinked:
                 continue
             side_ko = "매수" if f.side == "buy" else "매도"
             items.append((f"order:{f.ord_dt}:{f.odno}", 1,

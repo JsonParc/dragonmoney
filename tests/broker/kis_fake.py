@@ -182,7 +182,7 @@ CANCEL_PATH = "/uapi/overseas-stock/v1/trading/order-rvsecncl"
 CCNL_PATH = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
 
 
-def order_body(odno="0000123", ord_dt: str | None = None) -> dict:
+def order_body(odno="0000123", ord_dt: str | None = "20261202") -> dict:
     out = {"KRX_FWDG_ORD_ORGNO": "01790", "ODNO": odno, "ORD_TMD": "000001"}
     if ord_dt is not None:
         out["ORD_DT"] = ord_dt

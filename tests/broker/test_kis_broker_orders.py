@@ -489,6 +489,37 @@ def test_interrupted_sending_becomes_unknown_on_startup(session_factory):
     assert fake.calls_to(ORDER_PATH) == []
 
 
+def test_interrupted_claim_is_rejected_without_resending_or_blocking_next_order(session_factory):
+    b, fake, _ = make(session_factory)
+    with session_factory() as s:
+        s.add(row_from_intent(intent(key="crashed"), "executing", False, "kis_mock"))
+        s.commit()
+    assert b.mark_interrupted() == 1
+    r = row_of(session_factory, "crashed")
+    assert r.status == "rejected" and r.guard_code == "INTERRUPTED_BEFORE_SEND"
+    assert fake.calls_to(ORDER_PATH) == []
+    assert b.mark_interrupted() == 0
+    assert b.place(intent(key="stop-after-crash", side="sell", kind="stop_loss"), NOW).status == "open"
+    assert len(fake.calls_to(ORDER_PATH)) == 1
+
+
+@pytest.mark.parametrize("ord_dt", [None, "20260230", "not-a-date"])
+def test_order_without_valid_date_stays_unknown_and_never_guesses(session_factory, ord_dt):
+    b, fake, _ = make(session_factory)
+    fake.set("POST", ORDER_PATH, body=order_body("0000555", ord_dt=ord_dt))
+    assert b.place(intent(), NOW).guard == "KIS_UNKNOWN"
+    r = row_of(session_factory)
+    assert r.status == "unknown" and odno_of(r) == "0000555" and odt_of(r) is None
+    assert b.place(intent(key="again"), NOW).guard == "KIS_UNKNOWN_PENDING"
+    assert len(fake.calls_to(ORDER_PATH)) == 1
+
+
+@pytest.mark.parametrize("marker", ["00", "99", "NORMAL"])
+def test_unverified_amendment_marker_is_not_silently_ignored(marker):
+    with pytest.raises(KisSchemaError):
+        parse_fills([{**ccnl_row("0000125"), "rvse_cncl_dvsn": marker}])
+
+
 def test_partial_fill_then_expiry_cancels_remainder(session_factory):
     b, fake, _ = make(session_factory)
     b.place(intent(qty=3, expires_at=NOW + timedelta(minutes=30)), NOW)

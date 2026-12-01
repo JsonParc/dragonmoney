@@ -458,10 +458,16 @@ class KisBroker:
         else:
             odno = parse_order_odno(data)
             if odno:
-                odt = parse_order_date(data) or sent.astimezone(ORD_TZ).strftime("%Y%m%d")
+                odt = parse_order_date(data)
                 # logged before the DB write so the order number survives a failing write
                 log.info(redact(f"KIS order #{oid} accepted: ODNO={odno} ODT={odt} {t} {side} {qty} @ {price_str}"))
-                res = self._finish(oid, status="open", message=_odno_msg(odno, odt, avg))
+                if odt:
+                    res = self._finish(oid, status="open", message=_odno_msg(odno, odt, avg))
+                else:
+                    # Do not manufacture a date from an unverified KIS timezone. Preserve the ODNO for
+                    # the operator, but require reconciliation/manual confirmation before further orders.
+                    res = self._finish(oid, status="unknown", message=_odno_msg(odno, "", avg)
+                                       + f";SENT={sent.isoformat()}")
             else:
                 log.warning(redact(f"KIS order #{oid}: success answer without ODNO; outcome unknown"))
                 res = self._finish(oid, status="unknown")
@@ -472,18 +478,22 @@ class KisBroker:
 
     # ------------------------------------------------------------ startup
     def mark_interrupted(self) -> int:
-        """At startup: every 'sending' row of this broker died mid-request -> 'unknown' (never re-sent)."""
+        """Recover claims before sending separately from possibly transmitted orders. Never resend here."""
         with self._order_lock:
             with self._session_factory() as s:
                 rows = s.execute(select(OrderRow).where(OrderRow.broker == self.name,
-                                                        OrderRow.status == "sending")).scalars().all()
+                                                        OrderRow.status.in_(("executing", "sending")))).scalars().all()
                 for r in rows:
-                    r.status = "unknown"
+                    if r.status == "executing":
+                        r.status, r.guard_code = "rejected", "INTERRUPTED_BEFORE_SEND"
+                        r.message = "재시작 복구: 전송 전 중단된 주문 (미전송, 자동 재전송 안 함)"
+                    else:
+                        r.status = "unknown"
                 s.commit()
-                info = [(r.id, r.ticker, r.side, r.qty) for r in rows]
+                info = [(r.id, r.ticker, r.side, r.qty) for r in rows if r.status == "unknown"]
             for oid, t, side, qty in info:
                 self._alert_unknown(oid, t, side, qty)
-            return len(info)
+            return len(rows)
 
     # ------------------------------------------------------------ sync
     def _ccnl_params(self, start: str, end: str) -> dict:

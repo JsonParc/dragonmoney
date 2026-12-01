@@ -107,6 +107,7 @@ class KisFill:
     ord_time: time       # order time of day (time zone: kis.ORD_TZ)
     ord_dt: str = ""     # order date YYYYMMDD (time zone: kis.ORD_TZ)
     is_amendment: bool = False  # a cancel/amend row (any amendment field present and non-empty)
+    original_odno: str = ""
 
 
 _SIDES = {"01": "sell", "02": "buy"}
@@ -153,8 +154,16 @@ def parse_fills(rows: list[dict]) -> list[KisFill]:
             avg = _num(r.get("ft_ccld_unpr3"), "ft_ccld_unpr3")
             if avg <= 0:
                 raise KisSchemaError("KIS ccnl row has fills without a positive price")
+        parent = str(r.get("orgn_odno") or "").strip()
+        markers = [str(r.get(k) or "").strip() for k in _AMEND_FIELDS[1:]]
+        if parent and (not parent.isdigit() or not int(parent)):
+            raise KisSchemaError("KIS ccnl original order marker needs verification")
+        if any(v not in ("", "01", "02") for v in markers):
+            raise KisSchemaError("KIS ccnl amendment code needs verification (Task 9)")
+        if len({v for v in markers if v}) > 1:
+            raise KisSchemaError("KIS ccnl amendment codes disagree")
         out.append(KisFill(odno=str(r["odno"]).strip(), ticker=str(r["pdno"]).strip(), side=side,
                            ord_qty=ord_qty, filled_qty=filled, avg_price=avg, remaining_qty=remaining,
                            ord_time=_tmd(r["ord_tmd"]), ord_dt=ord_dt,
-                           is_amendment=any(str(r.get(k) or "").strip() for k in _AMEND_FIELDS)))
+                           is_amendment=bool(parent or any(markers)), original_odno=parent))
     return out
