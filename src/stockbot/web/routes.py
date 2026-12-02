@@ -206,6 +206,20 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
             pass
         return {"ok": True, "message": msg}
 
+    @r.get("/perf", dependencies=[need])
+    def perf(period: str = "all", start: str = "", end: str = ""):
+        """C48: return over 1m / 3m / 6m / 12m / all, or start~end (YYYY-MM-DD), with the curve for the chart."""
+        from stockbot.market_calendar import KST
+        from stockbot.report.perf import parse_period, period_stats
+
+        arg = f"{start}~{end}" if start else period
+        try:
+            s, e, label = parse_period(arg, now_fn().astimezone(KST).date())
+        except ValueError as ex:
+            raise HTTPException(422, str(ex))
+        st = period_stats(deps, s, e)
+        return {"label": label, "stats": st}
+
     @r.get("/redebate", dependencies=[need])
     def redebate_status():
         """Same check as Telegram /redebate (C45): may the latest session's empty debates run again now?"""

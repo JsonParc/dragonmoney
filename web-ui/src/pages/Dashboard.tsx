@@ -1,9 +1,84 @@
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import type { Dashboard as Dash, DebateValue } from "../api";
-import { pct, usd, won } from "../components";
+import { api, type Dashboard as Dash, type DebateValue, type Perf } from "../api";
+import { pct, usd, useLoad, won } from "../components";
 
 const cssVar = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+const PERIODS: [string, string][] = [["1m", "1개월"], ["3m", "3개월"], ["6m", "6개월"], ["12m", "12개월"], ["all", "전체"], ["custom", "직접"]];
+
+/** C48: return over 1 / 3 / 6 / 12 months, everything, or a range the user picks (bot vs SPY, % from the start).
+ *  Falls back to the plain equity chart where /api/perf is not available (the static learning-file site). */
+function PerfPanel({ fallback }: { fallback: Dash["equity_curve"] }) {
+  const [period, setPeriod] = useState("all");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [range, setRange] = useState<{ from: string; to: string } | null>(null);
+  const q = period === "custom" ? (range ? `start=${range.from}&end=${range.to}` : null) : `period=${period}`;
+  const { data, error } = useLoad(() => (q ? api.get<Perf>(`/perf?${q}`) : Promise.resolve(null)), [q]);
+  const st = data?.stats;
+  const tone = (x: number | null | undefined) => (x == null ? "" : x >= 0 ? "up" : "down");
+  if (error && !data && period === "all") {
+    return fallback.length > 1 ? (
+      <div className="panel" style={{ height: 200, padding: "12px 4px 4px" }}>
+        <ResponsiveContainer>
+          <LineChart data={fallback}>
+            <XAxis dataKey="date" hide />
+            <YAxis domain={["auto", "auto"]} hide />
+            <Tooltip formatter={(v: number) => usd(v)} labelFormatter={(l) => l} />
+            <Line type="monotone" dataKey="equity" name="봇" stroke={cssVar("--chart")} strokeWidth={2} dot={false} isAnimationActive={false} />
+            <Line type="monotone" dataKey="spy" name="SPY 보유 시" stroke={cssVar("--muted")} strokeDasharray="4 3" dot={false} isAnimationActive={false} />
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+    ) : null;
+  }
+  return (
+    <>
+      <h2>기간 수익률</h2>
+      <div className="panel">
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {PERIODS.map(([k, label]) => (
+            <button key={k} className={`btn ${period === k ? "primary" : ""}`} onClick={() => setPeriod(k)}>{label}</button>
+          ))}
+        </div>
+        {period === "custom" && (
+          <form style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8, alignItems: "center" }}
+            onSubmit={(e) => { e.preventDefault(); if (from) setRange({ from, to: to || "" }); }}>
+            <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label="시작 날짜" />
+            <span>~</span>
+            <input type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label="끝 날짜 (비우면 지금까지)" />
+            <button className="btn primary" disabled={!from}>보기</button>
+          </form>
+        )}
+        {error && <p className="error">{error}</p>}
+        {data && !st && <p className="muted" style={{ marginBottom: 0 }}>{data.label}: 이 기간에는 아직 기록이 없어요.</p>}
+        {st && (
+          <>
+            <p style={{ margin: "10px 0 4px" }}>
+              {data?.label} ({st.start} ~ {st.end}{st.partial ? ", 기록 시작일부터" : ""}){" "}
+              <strong className={`num ${tone(st.ret)}`}>{pct(st.ret ?? 0)}</strong>
+              <span className="muted num"> · SPY {st.spy_ret == null ? "-" : pct(st.spy_ret)} · 최대 낙폭 {pct(st.mdd)}</span>
+            </p>
+            <p className="muted num" style={{ margin: 0 }}>{usd(st.equity_start)} → {usd(st.equity_end)}</p>
+            <div style={{ height: 200, marginTop: 8 }}>
+              <ResponsiveContainer>
+                <LineChart data={st.curve}>
+                  <XAxis dataKey="date" hide />
+                  <YAxis domain={["auto", "auto"]} hide />
+                  <Tooltip formatter={(v: number) => pct(v)} labelFormatter={(l) => l} />
+                  <Line type="monotone" dataKey="equity_pct" name="봇" stroke={cssVar("--chart")} strokeWidth={2} dot={false} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="spy_pct" name="SPY 보유 시" stroke={cssVar("--muted")} strokeDasharray="4 3" dot={false} isAnimationActive={false} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </>
+        )}
+      </div>
+    </>
+  );
+}
 
 /** Does rebuttal help? The same graded debates, judged by the round-0 vote vs. the final decision. */
 function DebateValuePanel({ v }: { v: DebateValue }) {
@@ -67,19 +142,7 @@ export default function Dashboard({ dash }: { dash: Dash | null; refresh: () => 
         투입금 {usd(dash.budget_usd)} 대비 <span className={ret >= 0 ? "up" : "down"}>{pct(ret)}</span> · 현금 {usd(dash.cash)}
       </p>
 
-      {dash.equity_curve.length > 1 && (
-        <div className="panel" style={{ height: 200, padding: "12px 4px 4px" }}>
-          <ResponsiveContainer>
-            <LineChart data={dash.equity_curve}>
-              <XAxis dataKey="date" hide />
-              <YAxis domain={["auto", "auto"]} hide />
-              <Tooltip formatter={(v: number) => usd(v)} labelFormatter={(l) => l} />
-              <Line type="monotone" dataKey="equity" name="봇" stroke={cssVar("--chart")} strokeWidth={2} dot={false} isAnimationActive={false} />
-              <Line type="monotone" dataKey="spy" name="SPY 보유 시" stroke={cssVar("--muted")} strokeDasharray="4 3" dot={false} isAnimationActive={false} />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      )}
+      <PerfPanel fallback={dash.equity_curve} />
 
       <h2>보유 종목</h2>
       <div className="panel rows">

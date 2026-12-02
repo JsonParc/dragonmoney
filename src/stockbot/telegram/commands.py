@@ -28,7 +28,8 @@ HELP = """명령어
 /cost AI 비용 (원화 한도·잠금)  /costlock AI 비용 잠금  /costunlock manual|restart|recovery (PIN)
 /costlimit daily|monthly|call|total 금액 (PIN)  /paidseat 좌석 on|off (PIN)  /freeverify gemini|groq 근거|off (PIN)
 /redebate 지난 장 토론이 모두 비었을 때 다음 장 전에 다시 토론 (PIN)  /cards [토론번호] 카드 기록 보기
-/perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
+/perf 수익률 요약·그래프  /perf 1m|3m|6m|12m|전체  /perf 2026-12-01~2027-03-31 (직접 지정)
+/ask 질문 (또는 그냥 질문을 보내세요)
 /backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)
 /weblogin 웹 관리페이지 일회용 로그인 링크 (PIN, 5분)"""
 
@@ -58,7 +59,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("freeverify", "무료 AI 키 확인 등록 (PIN)"),
     ("redebate", "빈 토론 다시 하기 (PIN)"),
     ("cards", "토론 카드 기록 보기"),
-    ("perf", "수익률 요약"),
+    ("perf", "수익률·그래프 (1m 3m 6m 12m 전체 날짜~날짜)"),
     ("backup", "지금 백업"),
     ("backupstatus", "백업 상태"),
     ("unlockweb", "웹 로그인 잠금 해제 (PIN)"),
@@ -74,6 +75,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
 class Reply:
     text: str
     buttons: list[tuple[str, str]] | None = None
+    photo: bytes | None = None   # a PNG sent before the text (C48: /perf chart)
 
 
 # ------------------------------------------------------------- shared actions (web + telegram)
@@ -545,10 +547,11 @@ class CommandService:
                 return Reply("아직 토론이 없습니다.")
             return Reply("카드 기록을 볼 토론을 고르세요 (또는 /cards 토론번호):",
                          buttons=[(f"#{r.id} {r.ticker}", f"cards:{r.id}") for r in rows])
-        if cmd == "/perf":
-            from stockbot.report.perf import perf_text
+        if cmd == "/perf":  # C48: /perf [1m|3m|6m|12m|전체|날짜~날짜] with a chart image
+            from stockbot.report.perf import perf_reply
 
-            return Reply(perf_text(self.d))
+            text, png = perf_reply(self.d, arg, now.astimezone(KST).date())
+            return Reply(text, photo=png)
         if cmd in ("/backup", "/backupstatus"):
             b = getattr(self.d, "backup", None)
             if b is None:

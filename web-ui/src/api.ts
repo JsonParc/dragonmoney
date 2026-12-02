@@ -68,6 +68,13 @@ export type DebateDetail = {
   resolved: { action: string; rebuy_price?: number | null; switch_to?: string | null } | null;
   card_names?: Record<string, string>;  // Korean meaning of the cards this debate used (C47)
 };
+/** C48: return over a period (GET /api/perf), measured from the value at the period start. */
+export type PerfStats = {
+  start: string; end: string; partial: boolean; equity_start: number; equity_end: number;
+  ret: number | null; spy_ret: number | null; mdd: number;
+  curve: { date: string; equity: number; spy: number | null; equity_pct: number | null; spy_pct: number | null }[];
+};
+export type Perf = { label: string; stats: PerfStats | null };
 /** /redebate (C45): may the latest session's empty debates run again now? (same check as Telegram) */
 export type RedebateStatus = {
   session: string | null; empty: number | null; allowed: boolean; reason: string;

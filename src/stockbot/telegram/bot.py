@@ -55,6 +55,17 @@ class TelegramNotifier:
             delivered = self.send_to(cid, text, buttons) or delivered
         return delivered
 
+    def send_photo_to(self, chat_id: int, png: bytes, caption: str = "") -> bool:
+        """A chart image (C48). True only when Telegram confirmed it. Never raises."""
+        try:
+            r = self.client.post(API.format(token=self.token, method="sendPhoto"),
+                                 data={"chat_id": str(chat_id), "caption": redact(caption)[:1024]},
+                                 files={"photo": ("chart.png", png, "image/png")}, timeout=60)
+            return bool((r.json() if r.content else {}).get("ok"))
+        except (httpx.HTTPError, ValueError) as e:
+            log.warning("telegram photo failed: %s", type(e).__name__)
+            return False
+
     def send_document(self, path, caption: str = "") -> None:
         """Upload a file (backup fallback when Google Drive is not set up). Raises if every chat failed."""
         errors = []
@@ -234,6 +245,8 @@ class TelegramPoller:
                                          if is_stop else "⚠️ 명령 처리 확인 실패. 중복 실행을 방지하므로 /orders로 확인하세요.")
                 break  # don't acknowledge this failed update by fetching with a later offset
             if reply is not None and chat is not None:
+                if getattr(reply, "photo", None):
+                    self.notifier.send_photo_to(chat, reply.photo)
                 self.notifier.send_to(chat, reply.text, reply.buttons)
         return len(updates)
 
