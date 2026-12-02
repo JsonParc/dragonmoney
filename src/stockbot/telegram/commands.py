@@ -338,11 +338,16 @@ def status_text(deps, now: datetime) -> str:
 
 
 def positions_text(deps, now: datetime) -> str:
+    from stockbot.broker.mock_view import kis_mock_lines
+
     pf = portfolio_view(deps, PriceMarket(deps.prices, last_session(now)))
+    real = deps.runtime().mode.broker == "real"
+    lines = [f"[{'실계좌 (봇 몫)' if real else '봇 모의 장부'}] 총 ${pf.equity:,.2f} (현금 ${pf.cash:,.2f})"]
     if not pf.positions:
-        return "보유 종목이 없습니다."
-    return "\n".join(f"{p.ticker}: {p.qty}주 평단 ${p.avg_price:,.2f} 현재 ${p.last_price:,.2f} ({p.pnl_pct:+.1%})"
-                     for p in pf.positions.values())
+        lines.append("보유 종목이 없습니다.")
+    lines += [f"{p.ticker}: {p.qty}주 평단 ${p.avg_price:,.2f} 현재 ${p.last_price:,.2f} ({p.pnl_pct:+.1%})"
+              for p in pf.positions.values()]
+    return "\n".join(lines + [""] + kis_mock_lines(deps))  # C50: the 한투 모의투자 account, read only
 
 
 def debate_text(deps, debate_id: int) -> str:

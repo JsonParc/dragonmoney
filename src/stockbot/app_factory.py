@@ -84,6 +84,7 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
     )
     deps.real_broker = real_broker
     deps.live_gate = gate
+    deps.mock_broker = build_mock_broker(settings, session_factory, notifier)  # C50: shown, never ordered on
     deps.backup = build_backup(deps, settings)
     return deps
 
@@ -95,8 +96,9 @@ def build_live_broker(settings: Settings, session_factory, notifier):
 
 
 def build_mock_broker(settings: Settings, session_factory, notifier):
-    """KisBroker on the MOCK (virtual trading) server from STOCKBOT_KIS_MOCK_*, or None. Used only by the
-    --kis-check / --kis-roundtrip command line tools; the bot itself trades paper or live."""
+    """KisBroker on the MOCK (virtual trading) server from STOCKBOT_KIS_MOCK_*, or None. Orders only from the
+    --kis-check / --kis-roundtrip command line tools; the bot itself trades paper or live and only READS this
+    account for display (C50: web home, /positions)."""
     return _build_kis("mock", settings.kis_mock_app_key, settings.kis_mock_app_secret, settings.kis_mock_account,
                       session_factory, notifier)
 

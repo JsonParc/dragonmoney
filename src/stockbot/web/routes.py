@@ -68,6 +68,12 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
     def dashboard():
         return views.dashboard(deps, now_fn())
 
+    @r.get("/kis-mock", dependencies=[need])
+    def kis_mock():
+        """C50: the 한투 모의투자 account's holdings, read only (cached 60 s); separate so it never slows /dashboard."""
+        from stockbot.broker.mock_view import kis_mock_holdings
+        return kis_mock_holdings(deps)
+
     @r.get("/debates", dependencies=[need])
     def debates(limit: int = 20):
         return views.debates(deps, limit)

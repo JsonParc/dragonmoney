@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { api, type Dashboard as Dash, type DebateValue, type Perf } from "../api";
+import { api, type Dashboard as Dash, type DebateValue, type KisMock, type Perf, type Position } from "../api";
 import { pct, usd, useLoad, won } from "../components";
 
 const cssVar = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -80,6 +80,44 @@ function PerfPanel({ fallback }: { fallback: Dash["equity_curve"] }) {
   );
 }
 
+function PositionRows({ positions, empty }: { positions: Position[]; empty: string }) {
+  return (
+    <div className="panel rows">
+      {positions.length === 0 && <p className="muted" style={{ margin: 0 }}>{empty}</p>}
+      {positions.map((p) => (
+        <div className="row" key={p.ticker}>
+          <div><strong>{p.ticker}</strong><div className="sub num">{p.qty}주 · 평단 {usd(p.avg_price)}</div></div>
+          <div style={{ textAlign: "right" }}>
+            <div className="num">{usd(p.value)}</div>
+            <div className={`sub num ${p.pnl_pct >= 0 ? "up" : "down"}`}>{pct(p.pnl_pct)}</div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** C50: the 한투 모의투자 account, read only. Hidden where the API is not there (static learning-file site). */
+function KisMockPanel() {
+  const { data, error } = useLoad(() => api.get<KisMock>("/kis-mock"));
+  if (error || !data) return null;
+  return (
+    <>
+      <h2>한투 모의투자 계좌 <span className="muted" style={{ fontSize: 13, fontWeight: 400 }}>읽기 전용</span></h2>
+      {!data.configured ? (
+        <div className="panel"><p className="muted" style={{ margin: 0 }}>모의투자 계좌가 연결되지 않았어요. 서버에 STOCKBOT_KIS_MOCK_APP_KEY · APP_SECRET · ACCOUNT를 넣으면 보여요.</p></div>
+      ) : data.error ? (
+        <div className="panel"><p className="error" style={{ margin: 0 }}>계좌를 읽지 못했어요: {data.error}</p></div>
+      ) : (
+        <>
+          <p className="muted num" style={{ margin: "0 0 8px" }}>총 {usd(data.equity ?? 0)} · 달러 현금 {usd(data.cash ?? 0)}</p>
+          <PositionRows positions={data.positions ?? []} empty="모의투자 계좌에 보유 종목이 없어요." />
+        </>
+      )}
+    </>
+  );
+}
+
 /** Does rebuttal help? The same graded debates, judged by the round-0 vote vs. the final decision. */
 function DebateValuePanel({ v }: { v: DebateValue }) {
   const tone = (x: number | null) => (x === null ? "" : x >= 0 ? "up" : "down");
@@ -144,19 +182,10 @@ export default function Dashboard({ dash }: { dash: Dash | null; refresh: () => 
 
       <PerfPanel fallback={dash.equity_curve} />
 
-      <h2>보유 종목</h2>
-      <div className="panel rows">
-        {dash.positions.length === 0 && <p className="muted" style={{ margin: 0 }}>지금은 현금만 들고 있어요.</p>}
-        {dash.positions.map((p) => (
-          <div className="row" key={p.ticker}>
-            <div><strong>{p.ticker}</strong><div className="sub num">{p.qty}주 · 평단 {usd(p.avg_price)}</div></div>
-            <div style={{ textAlign: "right" }}>
-              <div className="num">{usd(p.value)}</div>
-              <div className={`sub num ${p.pnl_pct >= 0 ? "up" : "down"}`}>{pct(p.pnl_pct)}</div>
-            </div>
-          </div>
-        ))}
-      </div>
+      <h2>보유 종목 <span className="muted" style={{ fontSize: 13, fontWeight: 400 }}>{dash.mode.broker === "real" ? "실계좌 (봇 몫)" : "봇 모의 장부"}</span></h2>
+      <PositionRows positions={dash.positions} empty="지금은 현금만 들고 있어요." />
+
+      <KisMockPanel />
 
       <h2>봇 상태</h2>
       <div className="panel rows">

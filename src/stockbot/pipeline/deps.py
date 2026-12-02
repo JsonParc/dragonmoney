@@ -33,6 +33,7 @@ class Deps:
     fundamentals: Any = None  # FundamentalsStore
     real_broker: Any = None   # KisBroker for the live account (only when all live KIS env values exist)
     live_gate: Any = None     # LiveGate (the live double lock)
+    mock_broker: Any = None   # KisBroker for the 모의투자 account: READ ONLY display (C50), never ordered on
 
     def runtime(self) -> RuntimeConfig:
         with self.session_factory() as s:

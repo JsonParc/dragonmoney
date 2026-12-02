@@ -40,6 +40,10 @@ export type Mode = {
   halted?: boolean; halt_reason?: string | null;  // /stop emergency halt (older state files lack it)
 };
 export type Position = { ticker: string; qty: number; avg_price: number; last_price: number; pnl_pct: number; value: number };
+/** C50: the 한투 모의투자 account, read only (GET /api/kis-mock). */
+export type KisMock = {
+  configured: boolean; error?: string | null; positions?: Position[]; cash?: number | null; equity?: number | null; at?: string;
+};
 export type Dashboard = {
   equity: number; cash: number; peak_equity: number | null; drawdown_equity?: number | null; budget_usd: number; positions: Position[]; mode: Mode;
   pending_count: number; failing: string[]; cost: { spend: number; cap: number; state: string; unit?: string; day?: number; day_cap?: number; total?: number; total_cap?: number; locks?: string[] };
