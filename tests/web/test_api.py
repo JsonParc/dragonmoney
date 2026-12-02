@@ -37,6 +37,16 @@ def test_healthz_is_public(client):
     assert client.get("/healthz").json() == {"ok": True}
 
 
+def test_privacy_page_is_public_and_states_the_drive_scope(deps, tmp_path):
+    """Google requires a privacy policy URL before the backup OAuth app can be published (C44). It must be served
+    even with the web UI built (the SPA catch-all must not swallow it)."""
+    (tmp_path / "index.html").write_text("<html>spa</html>", encoding="utf-8")
+    c = TestClient(create_app(deps, deps.settings, static_dir=tmp_path, now_fn=lambda: T))
+    r = c.get("/privacy")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert "drive.file" in r.text and "spa" not in r.text
+
+
 def test_requires_login(client):
     assert client.get("/api/dashboard").status_code == 401
 
