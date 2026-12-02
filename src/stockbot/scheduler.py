@@ -135,6 +135,10 @@ def start_scheduler(deps, cycle, watcher):
     _cost_startup(deps)
     sched.add_job(guarded("cost_heartbeat", lambda: deps.budget.heartbeat(datetime.now(timezone.utc))), "interval",
                   minutes=10, id="cost_heartbeat", replace_existing=True, max_instances=1, coalesce=True)
+    # C43: reminders before a free verification runs out (or its key changed); each stage is sent once
+    from stockbot.llm.cost_ops import free_expiry_check
+    sched.add_job(guarded("free_expiry", lambda: free_expiry_check(deps, datetime.now(timezone.utc))), "interval",
+                  hours=1, id="free_expiry", replace_existing=True, max_instances=1, coalesce=True)
     sched.start()
     plan_today()
     sched.add_job(guarded("catch_up", lambda: catch_up(deps, cycle, datetime.now(timezone.utc))), "date",

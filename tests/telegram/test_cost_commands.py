@@ -112,6 +112,65 @@ def test_freeverify_records_evidence_expiry_and_the_key(d):
     assert "사용법" in ask(svc, "/freeverify openai 그냥")
 
 
+def _verified(d, fam="groq", key="GROQ-TEST-KEY"):
+    setattr(d.settings, f"{fam}_key", key)
+    pin(CommandService(d, d.settings), f"/freeverify {fam} 콘솔 Free 플랜")
+    return datetime.fromisoformat(d.runtime().cost.free_verified[fam]["until"])
+
+
+def _texts(d):
+    return [m.text for m in d.notifier.messages]
+
+
+def test_free_expiry_reminds_once_per_stage(d):
+    """C43: 14 / 7 / 1 days before and at expiry, one Telegram reminder each, never repeated (also not after a
+    restart: the stage sent is stored with the verification)."""
+    from stockbot.llm.cost_ops import free_expiry_check
+    until = _verified(d)
+    d.notifier.messages.clear()
+    free_expiry_check(d, until - timedelta(days=30))
+    assert _texts(d) == []
+    for at, word in ((until - timedelta(days=13), "13일"), (until - timedelta(days=6, hours=1), "7일"),
+                     (until - timedelta(hours=20), "1일"), (until + timedelta(minutes=1), "만료되었습니다")):
+        free_expiry_check(d, at)
+        free_expiry_check(d, at + timedelta(hours=1))           # hourly job: the same stage is not sent again
+        texts = _texts(d)
+        assert len(texts) == 1 and word in texts[0] and "/freeverify groq" in texts[0], (word, texts)
+        d.notifier.messages.clear()
+    free_expiry_check(d, until + timedelta(days=5))
+    assert _texts(d) == []
+
+
+def test_free_expiry_skips_stages_missed_while_down(d):
+    from stockbot.llm.cost_ops import free_expiry_check
+    until = _verified(d)
+    d.notifier.messages.clear()
+    free_expiry_check(d, until - timedelta(hours=3))            # bot was down at 14 and 7 days: only the latest
+    free_expiry_check(d, until - timedelta(hours=2))
+    assert len(_texts(d)) == 1 and "1일" in _texts(d)[0]
+
+
+def test_reverify_restarts_the_reminders(d):
+    from stockbot.llm.cost_ops import free_expiry_check
+    until = _verified(d)
+    free_expiry_check(d, until - timedelta(days=1))
+    assert "warned" in d.runtime().cost.free_verified["groq"]
+    _verified(d)                                                # a new verification has no stage sent yet
+    assert "warned" not in d.runtime().cost.free_verified["groq"]
+
+
+def test_free_expiry_reports_a_changed_key_once(d):
+    from stockbot.llm.cost_ops import free_expiry_check
+    _verified(d, "gemini", "GEMINI-OLD")
+    d.settings.gemini_key = "GEMINI-NEW"
+    d.notifier.messages.clear()
+    free_expiry_check(d, NOW + timedelta(days=1))
+    free_expiry_check(d, NOW + timedelta(days=2))
+    texts = _texts(d)
+    assert len(texts) == 1 and "키가 바뀌" in texts[0] and "/freeverify gemini" in texts[0]
+    assert "GEMINI-NEW" not in texts[0] and "GEMINI-OLD" not in texts[0]
+
+
 def test_freeverify_without_a_key_is_refused(d):
     text = pin(CommandService(d, d.settings), "/freeverify groq 무료 플랜")
     assert "키가 설정되어 있지 않아" in text and "groq" not in d.runtime().cost.free_verified

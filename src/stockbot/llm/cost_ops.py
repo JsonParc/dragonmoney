@@ -227,4 +227,77 @@ def set_free_verified(deps, fam: str, evidence: str | None, now: datetime) -> st
     if evidence is None:
         return f"{fam} 무료 확인을 지웠습니다. 이제 목록 가격으로 예산에 계산합니다."
     return (f"{fam} 무료 확인 (지금 키 {kid[:6]}…): {evidence}\n90일 유효 (~{until.date().isoformat()}). 그 뒤나 키를 "
-            f"바꾸면 다시 확인할 때까지 유료로 취급합니다 (유료 허용 좌석에서만).")
+            f"바꾸면 다시 확인할 때까지 유료로 취급합니다 (유료 허용 좌석에서만).\n"
+            f"만료 14·7·1일 전과 만료 때 텔레그램으로 알려 드립니다.")
+
+
+# C43: reminder stages, latest first wins; a stage is sent once per verification (stored as rec["warned"])
+_STAGE_RANK = {"14": 3, "7": 2, "1": 1, "expired": 0, "key": -1}
+
+
+def _stage(rec: dict, kid: str | None, now: datetime) -> tuple[str, datetime | None] | None:
+    from stockbot.llm.budget import _aware, _parse_time
+
+    if rec.get("key_id") != kid:
+        return "key", None
+    until = _parse_time(rec.get("until"))
+    if until is None:
+        return "expired", None
+    left = until - _aware(now)
+    for days, name in ((0, "expired"), (1, "1"), (7, "7"), (14, "14")):
+        if left <= timedelta(days=days):
+            return name, until
+    return None
+
+
+def _reminder(fam: str, stage: str, until: datetime | None, now: datetime) -> str:
+    from stockbot.llm.budget import _aware
+
+    again = (f"콘솔에서 아직 무료인지 확인하고 /freeverify {fam} 확인 근거 (PIN)를 보내 주세요. 확인 전에는 {fam}를 유료로 "
+             f"취급해 유료 허용 좌석이 없으면 {fam} AI 호출이 막힙니다.")
+    if stage == "key":
+        return f"⚠️ {fam} 키가 바뀌었거나 없어져 무료 확인이 무효가 되었습니다. " + again
+    if stage == "expired":
+        return f"⛔ {fam} 무료 확인이 만료되었습니다. " + again
+    days = max(1, math.ceil((until - _aware(now)).total_seconds() / 86400))
+    return f"⏰ {fam} 무료 확인이 {days}일 뒤 만료됩니다 (~{until.date().isoformat()}). " + again
+
+
+def free_expiry_check(deps, now: datetime) -> list[str]:
+    """Hourly (scheduler): remind the user before a free verification runs out, or when its key changed, so the
+    free AI calls are not silently blocked while nobody watches (C43). Each stage is stored before it is sent,
+    so restarts and the hourly repeat never send it twice; a new /freeverify starts the stages again."""
+    from stockbot.pause import update_runtime
+
+    cfg = deps.budget.config()
+    due: list[tuple[str, str, datetime | None, str]] = []
+    for fam, rec in sorted(cfg.free_verified.items()):
+        if not isinstance(rec, dict):
+            continue
+        hit = _stage(rec, _key_of(deps, fam), now)
+        if hit is None:
+            continue
+        stage, until = hit
+        sent = rec.get("warned")
+        if sent in _STAGE_RANK and _STAGE_RANK[sent] <= _STAGE_RANK[stage]:
+            continue
+        due.append((fam, stage, until, str(rec.get("at"))))
+    if not due:
+        return []
+
+    def fn(c):
+        v = dict(c.cost.free_verified)
+        done = []
+        for fam, stage, _, at in due:
+            rec = v.get(fam)
+            if isinstance(rec, dict) and str(rec.get("at")) == at:     # not re-verified in between
+                v[fam] = {**rec, "warned": stage}
+                done.append(fam)
+        c.cost.free_verified = v
+        return done
+    done = set(update_runtime(deps, fn))
+    texts = [_reminder(fam, stage, until, now) for fam, stage, until, _ in due if fam in done]
+    for t in texts:
+        log.warning(redact(f"free verification reminder: {t}"))
+        deps.notifier.send(t)
+    return texts

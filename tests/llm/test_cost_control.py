@@ -508,3 +508,4 @@ def test_scheduler_start_runs_the_restore_check_and_heartbeats(tmp_path, monkeyp
     sch.start_scheduler(d, cycle=None, watcher=None)
     assert (Path(tmp_path) / "cost_watermark.json").exists()          # startup_check wrote the first record
     assert "cost_heartbeat" in [j for j, _ in jobs]
+    assert "free_expiry" in [j for j, _ in jobs]                    # C43 reminders
