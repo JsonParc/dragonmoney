@@ -27,6 +27,10 @@ def trained():
         s.commit()
         debate_id = row.id
     d.scoreboard.record_debate(debate_id, result, 100)
+    # a debate nobody answered no longer moves a weight (C45), so the weight change is put in directly
+    with d.session_factory() as s:
+        d.scoreboard._apply(s, debate_id, [("chart_trend", -1.0, "invalid")])
+        s.commit()
     return d
 
 

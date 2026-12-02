@@ -206,4 +206,47 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
             pass
         return {"ok": True, "message": msg}
 
+    @r.get("/redebate", dependencies=[need])
+    def redebate_status():
+        """Same check as Telegram /redebate (C45): may the latest session's empty debates run again now?"""
+        from stockbot.pipeline.redebate import redebate_check
+
+        session, ids, problem = redebate_check(deps, now_fn())
+        return {"session": session.isoformat() if session else None, "empty": len(ids) if not problem else None,
+                "allowed": not problem, "reason": problem}
+
+    @r.post("/redebate", dependencies=[need])
+    async def redebate_run(request: Request):
+        """Same as Telegram /redebate (login + PIN). Runs in the background; the result goes to Telegram."""
+        from stockbot.pipeline.redebate import redebate, redebate_check
+
+        body: dict[str, Any] = await request.json()
+        res = pin_guard(deps).check(settings, body.get("pin"), now_fn())
+        if res == "locked":
+            raise HTTPException(429, "PIN을 여러 번 틀려 5분간 잠겼습니다.")
+        if res != "ok":
+            raise HTTPException(403, "다시 토론하려면 PIN이 필요합니다.")
+        now = now_fn()
+        session, ids, problem = redebate_check(deps, now)
+        if problem:
+            raise HTTPException(409, problem)
+
+        def job():
+            try:
+                text = redebate(deps, now)
+            except Exception as e:  # noqa: BLE001
+                from stockbot.secrets_filter import redact
+                text = redact(f"⚠️ 다시 토론 실패: {type(e).__name__}: {e}")
+            deps.notifier.send(text + " (웹)")
+        spawn(job)
+        return {"ok": True, "message": f"{session} 장을 다시 토론합니다 (빈 토론 {len(ids)}건 정리). "
+                                       "몇 분 걸리며, 끝나면 텔레그램으로 결과를 보냅니다."}
+
     return r
+
+
+def spawn(fn) -> None:
+    """Background work started from a request (tests replace it to run inline)."""
+    import threading
+
+    threading.Thread(target=fn, name="web-job", daemon=True).start()

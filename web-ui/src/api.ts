@@ -67,6 +67,8 @@ export type DebateDetail = {
   persuasion: { persuading_team: string | null; switched_seats: string[] };
   resolved: { action: string; rebuy_price?: number | null; switch_to?: string | null } | null;
 };
+/** /redebate (C45): may the latest session's empty debates run again now? (same check as Telegram) */
+export type RedebateStatus = { session: string | null; empty: number | null; allowed: boolean; reason: string };
 export type Approval = { id: number; ticker: string; side: string; qty: number; kind: string; reason: string; expires_at: string };
 export type Cluster = {
   id: number; headline: string; tickers: string[]; tags: string[]; verification: "confirmed" | "unconfirmed" | "contradicted";

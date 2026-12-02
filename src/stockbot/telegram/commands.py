@@ -27,6 +27,7 @@ HELP = """명령어
 /resetloss 실전 하루 손실 기준 초기화 (PIN)  /resetpeak 고점 대비 손실 기준 초기화 (PIN)
 /cost AI 비용 (원화 한도·잠금)  /costlock AI 비용 잠금  /costunlock manual|restart|recovery (PIN)
 /costlimit daily|monthly|call|total 금액 (PIN)  /paidseat 좌석 on|off (PIN)  /freeverify gemini|groq 근거|off (PIN)
+/redebate 지난 장 토론이 모두 비었을 때 다음 장 전에 다시 토론 (PIN)
 /perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
 /backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)"""
 
@@ -54,6 +55,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("costlimit", "AI 비용 한도 변경 (PIN)"),
     ("paidseat", "좌석별 유료 AI 대체 허용 (PIN)"),
     ("freeverify", "무료 AI 키 확인 등록 (PIN)"),
+    ("redebate", "빈 토론 다시 하기 (PIN)"),
     ("perf", "수익률 요약"),
     ("backup", "지금 백업"),
     ("backupstatus", "백업 상태"),
@@ -464,6 +466,13 @@ class CommandService:
             return self._ask_pin(chat_id, "resetloss", "", now)
         if cmd == "/resetpeak":
             return self._ask_pin(chat_id, "resetpeak", "", now)
+        if cmd == "/redebate":  # C45: says why not before asking the PIN
+            from stockbot.pipeline.redebate import redebate_check
+
+            session, ids, problem = redebate_check(self.d, now)
+            if problem:
+                return Reply(problem)
+            return self._ask_pin(chat_id, "redebate", "", now)
         if cmd == "/resume":
             return self._ask_pin(chat_id, "resume", "", now)
         if cmd == "/mode" and arg in ("paper", "real"):
@@ -558,7 +567,29 @@ class CommandService:
             from stockbot.broker.ops import reset_peak
 
             return Reply(reset_peak(self.d, now))
+        if action == "redebate":
+            from stockbot.pipeline.redebate import redebate, redebate_check
+
+            session, ids, problem = redebate_check(self.d, now)
+            if problem:
+                return Reply(problem)
+
+            def job():  # minutes of AI calls: off the Telegram loop, so /stop etc. keep working meanwhile
+                try:
+                    text = redebate(self.d, now)   # started right away: 'now' is the time it was asked
+                except Exception as e:  # noqa: BLE001
+                    from stockbot.secrets_filter import redact
+                    text = redact(f"⚠️ 다시 토론 실패: {type(e).__name__}: {e}")
+                self.d.notifier.send(text)
+            self._spawn(job)
+            return Reply(f"🔁 {session} 장을 다시 토론합니다 (빈 토론 {len(ids)}건 정리). 몇 분 걸리며, 끝나면 결과를 보냅니다.")
         return Reply("알 수 없는 요청입니다.")
+
+    @staticmethod
+    def _spawn(fn) -> None:
+        import threading
+
+        threading.Thread(target=fn, name="redebate", daemon=True).start()
 
     def _pending(self, now: datetime) -> Reply:
         rows = self.d.approvals.pending(now)
