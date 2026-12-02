@@ -1,4 +1,5 @@
 """/redebate (C45): run the latest closed session's post-close again when EVERY debate of it came back empty.
+C49: "empty" = no quorum (no direction and no deadlock), e.g. one seat answered while the rest hit free-tier limits.
 
 Example: the post-close ran while AI calls were blocked (free provider not verified yet), so no seat answered and
 nothing was decided. Before the next open the same prices and news are still the latest, so the debates can run
@@ -78,10 +79,13 @@ def redebate_check(deps, now: datetime) -> tuple[date | None, list[int], str]:
     with deps.session_factory() as s:
         ids = list(s.execute(select(DebateRow.id).where(DebateRow.as_of == session, DebateRow.kind == "regular"))
                    .scalars())
-        answered = s.execute(select(OpinionRow.id).where(OpinionRow.debate_id.in_(ids),
-                                                         OpinionRow.valid.is_(True))).first() if ids else None
-        if answered is not None:
-            return session, ids, (f"{session} 장에는 이미 AI가 답한 토론이 있어 다시 하지 않습니다 "
+        # C49: a debate counts as held once it reached a quorum: a direction, or a deadlock between full teams.
+        # One or two seats answering while the rest hit a rate limit decides nothing (no order, no team vote).
+        decided = s.execute(select(DebateRow.id).where(
+            DebateRow.id.in_(ids), (DebateRow.direction.is_not(None)) | (DebateRow.deadlock.is_(True)))).first() \
+            if ids else None
+        if decided is not None:
+            return session, ids, (f"{session} 장에는 이미 AI가 답한 토론(결론 남)이 있어 다시 하지 않습니다 "
                                   "(같은 날 결과를 두 번 매매·채점하지 않기 위해).")
         waiting = s.execute(select(OrderRow.id).where(OrderRow.status.in_(PENDING_STATUSES))).first()
         if waiting is not None or deps.approvals.pending(now):
@@ -140,7 +144,7 @@ def redebate(deps, now: datetime) -> str:
              + ("" if done else " (장 마감 작업이 끝나지 않음 — 자동 재시도)")]
     for r in rows:
         what = ("AI 응답 없음" if r.id not in answered else
-                "결론 없음(교착)" if r.deadlock else DIRECTION_TEXT.get(r.direction or "", "결정 없음"))
+                "결론 없음(교착)" if r.deadlock else DIRECTION_TEXT.get(r.direction or "", "AI 답 부족 (정족수 미달)"))
         lines.append(f"- {r.ticker}: {what}")
     if rep.staged:
         lines.append(f"주문 준비 {len(rep.staged)}건 (반자동이면 승인 요청을 확인하세요: /pending)")

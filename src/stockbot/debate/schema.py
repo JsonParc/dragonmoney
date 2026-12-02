@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -107,6 +108,10 @@ class Opinion(OpinionBody):
     provider: str | None = None   # which provider/model actually answered (model drift tracking)
     model: str | None = None
     llm_meta: dict = {}
+    # C49, only when valid is False: "provider" = no AI could answer (rate limit, quota, outage, cost lock; not the
+    # seat's fault, no penalty), "format" = an AI answered but not in the required form. error: the short reason.
+    fail: Literal["provider", "format"] | None = None
+    error: str | None = None
 
     @property
     def direction(self) -> Direction:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from typing import Callable, Literal
@@ -24,6 +25,9 @@ from stockbot.llm.base import LLMError
 from stockbot.llm.router import LLMRouter, complete_json
 from stockbot.models import DebateRow, OpinionRow
 from stockbot.risk.portfolio import PositionView
+from stockbot.secrets_filter import redact
+
+log = logging.getLogger(__name__)
 
 
 class DebateContext(BaseModel):
@@ -85,14 +89,21 @@ class DebateEngine:
 
     def _ask(self, seat: Seat, ctx: DebateContext, rnd: int, prior: list[Opinion]) -> Opinion:
         req = seat_prompt(seat, ctx, rnd, prior, horizon=self.cfg.grading_horizon_days)
+        error = None
         try:
             body, resp = complete_json(self.router, seat.seat_id, req, OpinionBody, self.now_fn())
-        except LLMError:
-            body, resp = None, None
+        except LLMError as e:  # no provider answered at all (C49: the reason is kept, not thrown away)
+            body, resp, error = None, None, redact(f"{type(e).__name__}: {e}")[:600]
+            log.warning(f"{ctx.ticker} r{rnd} {seat.seat_id}: {error}")
         who = {"provider": resp.provider, "model": resp.model, "llm_meta": resp.meta} if resp else {}
         if body is None:
+            if resp is None:
+                fail, text = "provider", "AI 사용량 한도·장애로 답을 받지 못해 기권 (좌석 잘못 아님, 감점 없음)"
+            else:
+                fail, text = "format", "AI 답이 정해진 형식이 아니어서 기권"
+                error = redact(f"형식 오류: {resp.text.strip()[:300]}")
             return Opinion(seat_id=seat.seat_id, team=seat.team, round=rnd, valid=False, action=Action.HOLD,
-                           confidence=0.0, rationale="응답 실패/형식 오류 (기권 처리)", **who)
+                           confidence=0.0, rationale=text, fail=fail, error=error, **who)
         body = _coerce(body, ctx.holding is not None)
         return Opinion(**body.model_dump(), seat_id=seat.seat_id, team=seat.team, round=rnd, **who)
 

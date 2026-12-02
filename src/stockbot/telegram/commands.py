@@ -384,7 +384,8 @@ def cards_text(deps, debate_id: int) -> str:
         lines.append(f"\n[라운드 {rnd[0]['round']}]")
         for o in rnd:
             if not o.get("valid", True):
-                lines.append(f"- {o['seat_id']}: 응답 실패 (카드 없음)")
+                why = {"provider": "AI 사용량 한도·장애 (감점 없음)", "format": "답 형식 오류"}.get(o.get("fail"), "응답 실패")
+                lines.append(f"- {o['seat_id']}: 기권 — {why}")
                 continue
             cards, risks, counters = o.get("cards") or [], o.get("risks") or [], o.get("counters") or []
             used.update(cards)

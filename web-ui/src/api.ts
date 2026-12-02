@@ -60,6 +60,7 @@ export type Opinion = {
   seat_id: string; team: "chart" | "news"; round: number; action: string; confidence: number; rationale: string;
   valid: boolean; rebuy_price?: number | null; expected_drop_pct?: number | null;
   cards?: string[]; risks?: string[]; counters?: { target: string; card: string; counter: string }[];
+  fail?: "provider" | "format" | null; error?: string | null;  // C49: why an invalid seat abstained
 };
 export type DebateDetail = {
   id: number; ticker: string; as_of: string; kind: string; rounds: Opinion[][]; direction: string | null;

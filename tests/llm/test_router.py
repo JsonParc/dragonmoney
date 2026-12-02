@@ -68,6 +68,65 @@ def test_router_falls_back_on_rate_limit(budget):
     assert r.text == '{"x":1}' and len(a.calls) == 1
 
 
+class Clock:
+    def __init__(self):
+        self.t = NOW
+        self.slept = []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, sec):
+        self.slept.append(sec)
+        self.t += timedelta(seconds=sec)
+
+
+def test_router_waits_out_a_short_rate_limit_on_the_same_provider(budget):
+    # C49: 8 seats at once overflow Groq's 8,000 tokens/minute; the provider says how long to wait
+    clock = Clock()
+    a = ScriptedClient([RateLimited("tpm", retry_after=12.0), '{"x":1}'])
+    b = ScriptedClient(['{"y":1}'])
+    r = LLMRouter({"s": [a, b]}, budget, sleep_fn=clock.sleep, clock=clock.now).complete("s", req(), NOW)
+    assert r.text == '{"x":1}' and len(a.calls) == 2 and b.calls == []
+    assert len(clock.slept) == 1 and 12.0 <= clock.slept[0] <= 15.0
+
+
+def test_router_gives_up_waiting_after_a_few_tries(budget):
+    clock = Clock()
+    a = ScriptedClient([RateLimited("tpm", retry_after=5.0)])
+    b = ScriptedClient(['{"y":1}'])
+    r = LLMRouter({"s": [a, b]}, budget, sleep_fn=clock.sleep, clock=clock.now).complete("s", req(), NOW)
+    assert r.text == '{"y":1}' and 2 <= len(a.calls) <= 4
+
+
+def test_router_skips_a_provider_whose_daily_quota_is_used_up(budget):
+    # Gemini free: 20 requests a day; once refused for the day it is not asked again until the reset
+    clock = Clock()
+    a = ScriptedClient([RateLimited("rpd", retry_after=3600.0, daily=True), '{"x":1}'])
+    b = ScriptedClient(['{"y":1}'])
+    router = LLMRouter({"s": [a, b], "t": [a, b]}, budget, sleep_fn=clock.sleep, clock=clock.now)
+    assert router.complete("s", req(), NOW).text == '{"y":1}'
+    assert router.complete("t", req(user="other"), NOW).text == '{"y":1}'
+    assert len(a.calls) == 1 and clock.slept == []                   # no waiting for a day, no second try
+    clock.t += timedelta(seconds=3601)                                # the quota is back
+    assert router.complete("t", req(user="third"), NOW).text == '{"x":1}'
+
+
+def test_router_does_not_wait_while_stopped(budget):
+    clock = Clock()
+    halted = []
+    a = ScriptedClient([RateLimited("tpm", retry_after=10.0), '{"x":1}'])
+
+    def sleep(sec):
+        clock.sleep(sec)
+        halted.append(True)                                           # /stop arrives during the wait
+    from stockbot.llm.base import LLMHalted
+    router = LLMRouter({"s": [a]}, budget, blocked_fn=lambda: bool(halted), sleep_fn=sleep, clock=clock.now)
+    with pytest.raises(LLMHalted):
+        router.complete("s", req(), NOW)
+    assert len(a.calls) == 1
+
+
 def test_budget_blocks_paid_not_free(budget_at_cap):
     paid = ScriptedClient(["p"], is_free=False, provider="openai", model="gpt-5-mini")
     free = ScriptedClient(["f"])

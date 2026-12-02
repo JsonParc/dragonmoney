@@ -58,6 +58,36 @@ def test_openai_rate_limit_is_rate_limited():
         _openai(openai.RateLimitError("slow", response=_resp(429), body=None)).complete(REQ)
 
 
+# C49: the real 429 texts seen 2026-12-02 (Groq per-minute tokens, Gemini free daily requests)
+GROQ_TPM = ("Rate limit reached for model `openai/gpt-oss-120b` in organization `org_x` service tier `on_demand` on "
+            "tokens per minute (TPM): Limit 8000, Used 7473, Requested 2163. Please try again in 12.27s.")
+GEMINI_RPD = ("You exceeded your current quota. * Quota exceeded for metric: generativelanguage.googleapis.com/"
+              "generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate "
+              "content requests per day limit exceeded on Free Tier.\nPlease retry in 3h54m10.689999541s.")
+
+
+def _rate_limited(text):
+    resp = httpx.Response(429, request=HTTP_REQ, text=text)   # Gemini sends the reason in the body only
+    with pytest.raises(RateLimited) as ei:
+        _openai(openai.RateLimitError("Error code: 429", response=resp, body=None)).complete(REQ)
+    return ei.value
+
+
+def test_rate_limit_reads_a_short_per_minute_wait():
+    e = _rate_limited(GROQ_TPM)
+    assert e.retry_after == pytest.approx(12.27) and not e.daily
+
+
+def test_rate_limit_reads_a_daily_quota_from_the_body():
+    e = _rate_limited(GEMINI_RPD)
+    assert e.daily and e.retry_after == pytest.approx(3 * 3600 + 54 * 60 + 10.69, abs=0.01)
+
+
+def test_rate_limit_without_a_hint_has_no_wait():
+    e = _rate_limited("slow down")
+    assert e.retry_after is None and not e.daily
+
+
 @pytest.mark.parametrize("exc", [
     anthropic.APITimeoutError(request=HTTP_REQ),
     anthropic.APIConnectionError(request=HTTP_REQ),

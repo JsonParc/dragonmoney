@@ -102,9 +102,12 @@ class Scoreboard:
     def record_debate(self, debate_id: int, result: DebateResult, ref_price: float) -> int | None:
         # a deadlock is only penalised at grading time, and only if not trading turned out wrong
         # C45: when NO seat answered at all (calls blocked by the cost guard, a network or provider outage), it
-        # says nothing about any seat, so nobody is penalised; a seat failing while others answer still is
+        # says nothing about any seat, so nobody is penalised. C49: the same holds for a single seat no provider
+        # could serve (free-tier rate limits hit some seats and not others): only a seat whose AI answered in the
+        # wrong form is penalised (older results without the reason: as before)
         nobody = not any(o.valid for r in result.rounds for o in r)
-        deltas = [] if nobody else [(seat, -self.cfg.invalid_penalty, "invalid") for seat in result.invalid_seats]
+        at_fault = sorted({o.seat_id for r in result.rounds for o in r if not o.valid and o.fail != "provider"})
+        deltas = [] if nobody else [(seat, -self.cfg.invalid_penalty, "invalid") for seat in at_fault]
         final_dirs = {o.seat_id: DIRECTION_OF[o.action].value for o in result.rounds[-1] if o.valid}
         # control group, free: the same final opinions counted with equal weights (do learned weights help?)
         equal, _ = direction_vote(result.rounds[-1], {}) if final_dirs else (None, None)

@@ -118,6 +118,19 @@ def test_opinions_record_which_model_answered():
     assert o.provider == "fake" and o.model == "fake-1"
 
 
+def test_a_failed_seat_says_why(session_factory):
+    # C49: the reason was thrown away, so nobody could tell a rate limit from a bad answer
+    from stockbot.llm.base import RateLimited
+    script = {**{s: [body("BUY")] for s in SEAT_IDS}, "chart_trend": [RateLimited("used up", daily=True)],
+              "news_case": ["garbage", "still garbage"]}
+    res = engine(scripted_router(script)).run(ctx(), W1)
+    by = {o.seat_id: o for o in res.rounds[0]}
+    assert by["chart_trend"].fail == "provider" and "한도" in by["chart_trend"].rationale
+    assert by["chart_trend"].error and "한도 소진 (하루)" in by["chart_trend"].error
+    assert by["news_case"].fail == "format" and "형식" in by["news_case"].rationale
+    assert by["news_news"].fail is None and by["news_news"].valid
+
+
 def test_failed_seat_has_no_model():
     res = engine(scripted_router({s: [LLMError("down")] for s in SEAT_IDS})).run(ctx(), W1)
     assert res.rounds[0][0].provider is None

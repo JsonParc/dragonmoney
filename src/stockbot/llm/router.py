@@ -4,14 +4,16 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Callable, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from stockbot.config import RuntimeConfig, Settings
 from stockbot.llm.base import (AllProvidersFailed, CostBlocked, LLMBilledFailure, LLMClient, LLMError, LLMHalted,
-                               LLMRequest, LLMResponse, LLMUncertain)
+                               LLMRequest, LLMResponse, LLMUncertain, RateLimited)
 from stockbot.llm.budget import BudgetTracker
 from stockbot.llm.cache import CachedClient
 from stockbot.llm.pricing import DEFAULT_MODELS, FREE_PROVIDERS, VISION_PROVIDERS
@@ -42,15 +44,40 @@ DEFAULT_CHAINS: dict[str, list[str]] = {
 }
 PAID_TAIL = ["openai", "anthropic"]
 
+# C49 rate limits. The 8 seats ask at once; free tiers allow little per minute (Groq: 8,000 tokens a minute per
+# model) or per day (Gemini 3.5 Flash free: 20 requests). A short wait the provider asks for is waited out on the
+# same provider (a few times); a longer one, or a per-day quota, parks that provider until it says it is back, so
+# later seats go straight to the next one instead of being refused again.
+RATE_WAIT_MAX = 65.0
+RATE_TRIES = 3
+RATE_PARK_UNKNOWN = 3600.0  # a per-day refusal without a reset time: try again in an hour
+
 
 class LLMRouter:
     def __init__(self, chains: dict[str, list[LLMClient]], budget: BudgetTracker,
-                 blocked_fn: Callable[[], bool] | None = None):
+                 blocked_fn: Callable[[], bool] | None = None, sleep_fn: Callable[[float], None] | None = None,
+                 clock: Callable[[], datetime] | None = None):
         self.chains = chains
         self.budget = budget
         # checked before EVERY call (not once per run): True -> LLMHalted, nothing is sent. The app wires the
         # /stop emergency halt here; a failing check counts as blocked (fail closed).
         self.blocked_fn = blocked_fn
+        self.sleep_fn = sleep_fn or time.sleep
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self._parked: dict[int, datetime] = {}  # id(client) -> refused until (wall clock)
+        self._park_lock = threading.Lock()
+
+    def _parked_until(self, client: LLMClient) -> datetime | None:
+        with self._park_lock:
+            until = self._parked.get(id(client))
+            if until is not None and self.clock() >= until:
+                del self._parked[id(client)]
+                return None
+            return until
+
+    def _park(self, client: LLMClient, seconds: float) -> None:
+        with self._park_lock:
+            self._parked[id(client)] = self.clock() + timedelta(seconds=seconds)
 
     def _paid_allowed(self, seat_id: str) -> bool:
         try:
@@ -85,9 +112,22 @@ class LLMRouter:
             raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (AI 호출 안 함)")
         errors: list[str] = []
         for attempt, client in enumerate(self._ordered(seat_id, now)):
-            if self._blocked():  # again before every provider attempt: /stop may land mid-chain
-                raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (남은 AI 호출 중단)")
+            until = self._parked_until(client)
+            if until is not None:  # its quota is used up: not asked again until it said it is back
+                errors.append(f"{client.provider}: 사용량 한도 소진 ({until:%H:%M} UTC까지 쉼)")
+                continue
             r = req if (req.image_png is None or client.supports_image) else req.model_copy(update={"image_png": None})
+            resp = self._try(seat_id, client, r, now, attempt, errors)
+            if resp is not None:
+                return resp
+        raise AllProvidersFailed(f"seat {seat_id}: " + ("; ".join(errors) or "no providers"))
+
+    def _try(self, seat_id: str, client: LLMClient, r: LLMRequest, now: datetime, attempt: int,
+             errors: list[str]) -> LLMResponse | None:
+        """One provider: its answer, or None after noting why it failed. Waits out a short rate limit."""
+        for tries in range(1, RATE_TRIES + 1):
+            if self._blocked():  # again before every provider attempt: /stop may land mid-chain or mid-wait
+                raise LLMHalted(f"seat {seat_id}: 긴급 정지 중 (남은 AI 호출 중단)")
             lookup = getattr(client, "lookup", None)
             hit = lookup(r) if callable(lookup) else None
             if hit is not None:  # answered from the cache: nothing is sent, nothing reserved
@@ -96,13 +136,27 @@ class LLMRouter:
                 res = self.budget.reserve(seat_id, client, r, now, attempt)
             except CostBlocked as e:
                 errors.append(f"{client.provider}: {e}")
-                continue
+                return None
             except Exception as e:  # noqa: BLE001 - the cost check itself failed: nothing is sent (fail closed)
                 log.error(redact(f"cost check failed for {seat_id}/{client.provider}: {type(e).__name__}: {e}"))
                 errors.append(f"{client.provider}: 비용 점검 실패 ({type(e).__name__})")
-                continue
+                return None
             try:
                 resp = client.complete(r)
+            except RateLimited as e:  # refused before any work: nothing billed
+                self.budget.release(res)
+                wait = e.retry_after
+                if not e.daily and wait is not None and wait <= RATE_WAIT_MAX and tries < RATE_TRIES:
+                    log.info(f"{seat_id}/{client.provider}: rate limited, waiting {wait:.1f}s")
+                    self.sleep_fn(wait + 1.0)
+                    continue
+                if e.daily or (wait is not None and wait > RATE_WAIT_MAX):
+                    self._park(client, wait if wait is not None else RATE_PARK_UNKNOWN)
+                    log.warning(redact(f"{client.provider}/{client.model}: quota used up, parked: {e}"))
+                    errors.append(f"{client.provider}: 사용량 한도 소진" + (" (하루)" if e.daily else ""))
+                else:
+                    errors.append(f"{client.provider}: 사용량 한도 (분당)")
+                return None
             except LLMBilledFailure as e:  # billed but unusable (e.g. a refusal): settle its usage, try the next
                 try:
                     self.budget.settle_usage(res, client.provider, client.model, e.input_tokens, e.output_tokens,
@@ -110,15 +164,15 @@ class LLMRouter:
                 except Exception as err:  # noqa: BLE001 - the row stays 'reserved' ('uncertain' at restart)
                     log.error(redact(f"cost settle failed: {type(err).__name__}: {err}"))
                 errors.append(f"{client.provider}: {type(e).__name__}")
-                continue
+                return None
             except LLMUncertain as e:  # maybe billed: the reservation stays counted
                 self.budget.uncertain(res)
                 errors.append(f"{client.provider}: {type(e).__name__}")
-                continue
+                return None
             except LLMError as e:  # definitely refused: nothing billed
                 self.budget.release(res)
-                errors.append(f"{client.provider}: {type(e).__name__}")
-                continue
+                errors.append(f"{client.provider}: {type(e).__name__} {str(e)[:120]}")
+                return None
             except BaseException:  # unknown outcome (a bug, an interrupt): keep it counted
                 self.budget.uncertain(res)
                 raise
@@ -130,7 +184,7 @@ class LLMRouter:
             except Exception as e:  # noqa: BLE001 - the row stays 'reserved' (counted; 'uncertain' at restart)
                 log.error(redact(f"cost settle failed for {seat_id}/{client.provider}: {type(e).__name__}: {e}"))
             return resp
-        raise AllProvidersFailed(f"seat {seat_id}: " + ("; ".join(errors) or "no providers"))
+        return None
 
 
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.S)

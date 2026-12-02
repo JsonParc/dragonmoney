@@ -20,8 +20,8 @@ function CardLog({ d }: { d: Detail }) {
           <strong>{i === 0 ? "첫 발언" : `반박 ${i}라운드`}</strong>
           {r.map((o) => (
             <div className="opinion" key={`${i}-${o.seat_id}`}>
-              <div className={`who ${o.team}`}>{SEAT_KO[o.seat_id] ?? o.seat_id} · {ACTION_KO[o.action] ?? o.action}</div>
-              {!o.valid ? <p className="muted">응답 실패 (카드 없음)</p> : (
+              <div className={`who ${o.team}`}>{SEAT_KO[o.seat_id] ?? o.seat_id} · {o.valid ? ACTION_KO[o.action] ?? o.action : "기권"}</div>
+              {!o.valid ? <p className="muted">{abstainText(o)} (카드 없음)</p> : (
                 <ul style={{ margin: "4px 0", paddingLeft: 18 }}>
                   <li>근거: {(o.cards ?? []).length ? (o.cards ?? []).map(ko).join(", ") : "없음"}</li>
                   {(o.risks ?? []).length > 0 && <li>스스로 꼽은 위험: {(o.risks ?? []).map(ko).join(", ")}</li>}
@@ -36,6 +36,13 @@ function CardLog({ d }: { d: Detail }) {
       ))}
     </div>
   );
+}
+
+/** C49: why a seat abstained. A provider limit/outage is not the seat's fault (no penalty); a bad answer is. */
+function abstainText(o: Opinion): string {
+  if (o.fail === "provider") return "AI 사용량 한도·장애로 답을 받지 못해 기권했어요 (좌석 잘못이 아니라 감점 없음).";
+  if (o.fail === "format") return "AI 답이 정해진 형식이 아니어서 기권 처리됐어요.";
+  return "응답 실패로 기권 처리됐어요.";
 }
 
 function Cards({ o }: { o: Opinion }) {
@@ -84,8 +91,9 @@ export default function DebateDetail() {
       <div className="panel rows">
         {final.map((o) => (
           <div className="opinion" key={o.seat_id}>
-            <div className={`who ${o.team}`}>{SEAT_KO[o.seat_id] ?? o.seat_id} · {ACTION_KO[o.action] ?? o.action} <span className="muted num">확신 {Math.round(o.confidence * 100)}%</span></div>
-            <p>{o.valid ? o.rationale : "응답 실패로 기권 처리됐어요."}</p>
+            <div className={`who ${o.team}`}>{SEAT_KO[o.seat_id] ?? o.seat_id} · {o.valid ? <>{ACTION_KO[o.action] ?? o.action} <span className="muted num">확신 {Math.round(o.confidence * 100)}%</span></> : "기권"}</div>
+            <p>{o.valid ? o.rationale : abstainText(o)}</p>
+            {!o.valid && o.error && <p className="muted" style={{ fontSize: 13, margin: 0 }}>{o.error}</p>}
             {o.valid && <Cards o={o} />}
           </div>
         ))}

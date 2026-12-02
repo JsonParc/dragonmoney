@@ -74,6 +74,34 @@ def test_redebate_replaces_the_empty_debates_and_undoes_their_old_penalties():
     assert "5건" in text and "UP" in text
 
 
+class OneSeatRouter:
+    """Only one seat gets through, the rest hit the free daily quota (the server on 2026-12-02)."""
+
+    def __init__(self, working):
+        self.working = working
+
+    def complete(self, seat, req, now):
+        if seat in ("chart_indicator", "referee"):
+            return self.working.complete(seat, req, now)
+        from stockbot.llm.base import RateLimited
+        raise RateLimited("daily quota", daily=True)
+
+
+def test_redebate_runs_again_when_no_debate_reached_a_quorum():
+    # C49: one seat answering is not a debate: nothing was decided, so the session may be debated again
+    deps = make_deps()
+    working = deps.engine.router
+    deps.engine.router = OneSeatRouter(working)
+    rep = DailyCycle(deps).post_close(SESSION, NOW)
+    deps.engine.router = working
+    assert _count(deps, OpinionRow, OpinionRow.valid.is_(True)) == len(rep.debates)   # one per debate
+    assert _count(deps, ScoreEvent) == 0                         # nobody penalised for the provider's limit
+    session, ids, problem = redebate_check(deps, LATER)
+    assert problem == "" and sorted(ids) == sorted(rep.debates)
+    text = redebate(deps, LATER)
+    assert "5건" in text and "UP" in text and staged_orders(deps)
+
+
 def test_redebate_refuses_when_the_session_already_has_answers():
     deps = make_deps()
     DailyCycle(deps).post_close(SESSION, NOW)

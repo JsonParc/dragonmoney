@@ -3,12 +3,34 @@ Claude goes through the official Anthropic SDK."""
 from __future__ import annotations
 
 import base64
+import re
 
 from stockbot.llm.base import LLMBilledFailure, LLMError, LLMRequest, LLMResponse, LLMUncertain, RateLimited
 from stockbot.llm.pricing import cost, key_id
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
 GROQ_BASE = "https://api.groq.com/openai/v1"
+
+# "Please try again in 12.27s" (Groq), "Please retry in 3h54m10.6s" (Gemini), "try again in 1m2.5s", "862.5ms"
+_WAIT = re.compile(r"(?:try again|retry) in\s+((?:\d+(?:\.\d+)?(?:h|ms|m|s))+)", re.I)
+_PART = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s)")
+_UNIT = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+_DAILY = re.compile(r"per day|PerDay|\(RPD\)|\(TPD\)", re.I)
+
+
+def rate_limited(e: Exception) -> RateLimited:
+    """A provider's 429 with the wait it asked for and whether it is a per-day quota (C49). Gemini puts the
+    reason only in the body; the SDK message is then just 'Error code: 429'."""
+    resp = getattr(e, "response", None)
+    try:
+        body = resp.text if resp is not None else ""
+    except Exception:  # noqa: BLE001 - a streamed/closed body: the message alone
+        body = ""
+    text = f"{e} {body}"
+    m = _WAIT.search(text)
+    wait = sum(float(n) * _UNIT[u] for n, u in _PART.findall(m.group(1))) if m else None
+    msg = " ".join(body.split())[:400] if body else str(e)
+    return RateLimited(msg, retry_after=wait, daily=bool(_DAILY.search(text)))
 
 
 class OpenAICompatClient:
@@ -39,7 +61,7 @@ class OpenAICompatClient:
         try:
             r = self._client.chat.completions.create(**kw)
         except openai.RateLimitError as e:
-            raise RateLimited(str(e)) from e
+            raise rate_limited(e) from e
         except (openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError) as e:
             raise LLMUncertain(str(e)) from e  # may have been processed and billed: counted at the reservation
         except openai.APIError as e:
@@ -87,7 +109,7 @@ class AnthropicClient:
                 betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             )
         except anthropic.RateLimitError as e:
-            raise RateLimited(str(e)) from e
+            raise rate_limited(e) from e
         except (anthropic.APITimeoutError, anthropic.APIConnectionError, anthropic.InternalServerError) as e:
             raise LLMUncertain(str(e)) from e  # may have been processed and billed: counted at the reservation
         except anthropic.APIStatusError as e:

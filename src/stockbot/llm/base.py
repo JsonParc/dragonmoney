@@ -42,7 +42,12 @@ class LLMError(Exception):
 
 
 class RateLimited(LLMError):
-    pass
+    """429. retry_after: the wait the provider asked for (seconds), None when it gave none. daily: a per-day
+    quota (e.g. Gemini free: 20 requests a day), not worth waiting for inside a debate."""
+
+    def __init__(self, message: str = "", retry_after: float | None = None, daily: bool = False):
+        super().__init__(message)
+        self.retry_after, self.daily = retry_after, daily
 
 
 class AllProvidersFailed(LLMError):

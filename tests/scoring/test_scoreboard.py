@@ -80,6 +80,18 @@ def test_persuasion_bonus_only_when_correct(board):
     assert -1.0 in {e.delta for e in board_events(board, "news_case")}  # HOLD while price moved 3%
 
 
+def test_a_seat_the_provider_could_not_serve_is_not_penalised(board):
+    # C49: a rate limit or outage is not the seat's fault; a bad answer (format) still is
+    res = persuaded_result()
+    fin = res.rounds[-1]
+    fin[0] = fin[0].model_copy(update={"valid": False, "fail": "provider"})
+    fin[1] = fin[1].model_copy(update={"valid": False, "fail": "format"})
+    res = res.model_copy(update={"invalid_seats": [fin[0].seat_id, fin[1].seat_id]})
+    board.record_debate(1, res, 100)
+    assert board_events(board, fin[0].seat_id) == []
+    assert [e.reason for e in board_events(board, fin[1].seat_id)] == ["invalid"]
+
+
 def test_persuasion_penalty_when_wrong(board):
     board.record_debate(1, persuaded_result(Direction.BUY_SIDE, Team.CHART), 100)
     board.grade_due(date(2024, 6, 10), close_on=lambda t, d: 97.0)
