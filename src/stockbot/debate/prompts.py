@@ -28,6 +28,11 @@ _RULES = """규칙:
 {schema}"""
 
 _REFEREE_SYSTEM = "너는 투자 토론의 심판이자 리스크 관리자다. 투표권은 없고 공정하게 요약한다."
+# C45: current free models think before they answer, and the thinking counts against max_tokens (gemini-3.5-flash
+# used ~700 thinking tokens on a seat prompt, then ~270 for the JSON; at 700 every answer was cut off). The
+# thinking itself is left at the model default (no change to how they decide); only the room is larger.
+SEAT_MAX_TOKENS = 2000
+REFEREE_MAX_TOKENS = 1500
 _HELD_ACTIONS = "ADD, HOLD, TRIM, SELL, SELL_REBUY, SWITCH"
 _NEW_ACTIONS = "BUY, HOLD"
 
@@ -44,10 +49,26 @@ def prompt_version() -> str:
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
+def _type_text(v: dict, defs: dict) -> str:
+    """One field's type as plain words ("number 0~1 또는 null"). C45: the raw JSON-schema form of an optional
+    field ([{"type": "number"}, {"type": "null"}]) was copied literally by some models ("size_pct": [0.2, null])."""
+    if "$ref" in v:
+        d = defs.get(v["$ref"].split("/")[-1], {})
+        return "|".join(d["enum"]) if "enum" in d else "object"
+    if "anyOf" in v:
+        return " 또는 ".join(_type_text(x, defs) for x in v["anyOf"])
+    t = v.get("type", "")
+    if t == "array":
+        return f"array of {_type_text(v.get('items', {}), defs) or 'any'}"
+    if "minimum" in v and "maximum" in v:
+        return f"{t} {v['minimum']}~{v['maximum']}"
+    return t or "object"
+
+
 def _schema() -> str:
-    props = OpinionBody.model_json_schema()["properties"]
-    return json.dumps({k: v.get("type", v.get("anyOf", v.get("$ref", ""))) for k, v in props.items()},
-                      ensure_ascii=False)
+    schema = OpinionBody.model_json_schema()
+    defs = schema.get("$defs", {})
+    return json.dumps({k: _type_text(v, defs) for k, v in schema["properties"].items()}, ensure_ascii=False)
 
 
 def _anon(text: str, ticker: str, as_of_iso: str) -> str:
@@ -107,7 +128,7 @@ def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinio
     if ctx.anonymize:
         user = _anon(user, ctx.ticker, ctx.as_of.isoformat())
     image = ctx.chart_png if (seat.uses_image and seat.team == Team.CHART) else None
-    return LLMRequest(system=system, user=user, image_png=image, max_tokens=700)
+    return LLMRequest(system=system, user=user, image_png=image, max_tokens=SEAT_MAX_TOKENS)
 
 
 def referee_prompt(ctx: "DebateContext", final: list[Opinion], direction: str | None, deadlock: bool) -> LLMRequest:
@@ -119,4 +140,4 @@ def referee_prompt(ctx: "DebateContext", final: list[Opinion], direction: str | 
     user = "\n".join(lines)
     if ctx.anonymize:
         user = _anon(user, ctx.ticker, ctx.as_of.isoformat())
-    return LLMRequest(system=_REFEREE_SYSTEM, user=user, max_tokens=400, want_json=False)
+    return LLMRequest(system=_REFEREE_SYSTEM, user=user, max_tokens=REFEREE_MAX_TOKENS, want_json=False)

@@ -36,8 +36,10 @@ import struct
 PRICE_VERSION = "2026-12-01-official"
 
 DEFAULT_MODELS = {
-    "gemini": "gemini-2.5-flash",
-    "gemini_lite": "gemini-2.5-flash-lite",
+    # C45 (2026-12-02): gemini-2.5-flash and -flash-lite answer 404 on the API (still listed, no longer served);
+    # these answered with the owner's free key on that day
+    "gemini": "gemini-3.5-flash",
+    "gemini_lite": "gemini-3.5-flash-lite",
     # C41 (2026-12-02): the former Groq models were shut down; these are Groq production models with no shutdown
     # announced (console.groq.com/docs/models, /docs/deprecations)
     "groq": "openai/gpt-oss-120b",

@@ -149,7 +149,8 @@ def test_web_redebate_shows_the_check_and_needs_the_pin(monkeypatch):
     jobs = []
     c = _web(deps, monkeypatch, jobs)
     st = c.get("/api/redebate").json()
-    assert st == {"session": SESSION.isoformat(), "empty": 5, "allowed": True, "reason": ""}
+    assert st == {"session": SESSION.isoformat(), "empty": 5, "allowed": True, "reason": "", "running": False,
+                  "debated": 5}
     assert c.post("/api/redebate", json={"pin": "0000"}).status_code == 403 and not jobs
     r = c.post("/api/redebate", json={"pin": "1234"})
     assert r.status_code == 200 and "다시 토론" in r.json()["message"] and len(jobs) == 1

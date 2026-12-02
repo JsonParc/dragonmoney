@@ -13,6 +13,8 @@ MAX_FAILS = 5
 LOCK_SECONDS = 300        # first lock: 5 minutes
 LOCK_MAX_SECONDS = 3600   # each lock in a row doubles, up to 1 hour
 SESSION_KEY = "session_version"
+LINK_KEY = "web_login_link"
+LINK_SECONDS = 300
 
 
 def lock_seconds(streak: int, base: float = LOCK_SECONDS, cap: float = LOCK_MAX_SECONDS) -> float:
@@ -47,6 +49,7 @@ class Auth:
     def __init__(self, secret_key: str, password: str, version_fn: Callable[[], int] = lambda: 0,
                  on_lock: Callable[[float], None] | None = None, clock: Callable[[], float] = time.time):
         self._ser = URLSafeTimedSerializer(secret_key, salt="stockbot-web")
+        self._link_ser = URLSafeTimedSerializer(secret_key, salt="stockbot-web-link")
         self._password = password
         self._version = version_fn
         self._on_lock = on_lock
@@ -78,6 +81,37 @@ class Auth:
                         pass
             raise HTTPException(401, "비밀번호가 틀렸습니다.")
         self._fails, self._streak = 0, 0
+        return self._ser.dumps({"u": "admin", "v": self._version()})
+
+    # ---- one-time login link (C46): Telegram /weblogin (PIN) -> 5 minutes, single use, newest link only.
+    # It does not go through the password lock: someone hammering the password can't keep the owner out.
+    def issue_link(self, session_factory) -> str:
+        import secrets
+
+        from stockbot.settings_store import set_kv
+
+        nonce = secrets.token_urlsafe(16)
+        with session_factory() as s:
+            set_kv(s, LINK_KEY, {"n": nonce, "exp": self._clock() + LINK_SECONDS})
+            s.commit()
+        return self._link_ser.dumps({"n": nonce})
+
+    def redeem_link(self, session_factory, token: str) -> str | None:
+        """A session cookie value for a valid, unused, unexpired link (it is used up), else None."""
+        from stockbot.settings_store import get_kv, set_kv
+
+        try:
+            data = self._link_ser.loads(token or "")
+        except BadSignature:
+            return None
+        with session_factory() as s:
+            rec = get_kv(s, LINK_KEY) or {}
+            ok = (isinstance(data, dict) and isinstance(rec, dict) and rec.get("n")
+                  and hmac.compare_digest(str(data.get("n", "")), str(rec["n"])) and self._clock() < rec.get("exp", 0))
+            if not ok:
+                return None
+            set_kv(s, LINK_KEY, {})   # single use
+            s.commit()
         return self._ser.dumps({"u": "admin", "v": self._version()})
 
     def require(self, request: Request) -> None:

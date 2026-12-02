@@ -209,11 +209,23 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
     @r.get("/redebate", dependencies=[need])
     def redebate_status():
         """Same check as Telegram /redebate (C45): may the latest session's empty debates run again now?"""
+        import threading
+
+        from sqlalchemy import func, select
+
+        from stockbot.models import DebateRow
         from stockbot.pipeline.redebate import redebate_check
 
         session, ids, problem = redebate_check(deps, now_fn())
+        # a post-close (scheduled or /redebate) holds this lock while it debates: the page shows "running"
+        running = deps.__dict__.setdefault("_post_close_lock", threading.Lock()).locked()
+        debated = 0
+        if session is not None:
+            with deps.session_factory() as s:
+                debated = s.execute(select(func.count()).select_from(DebateRow).where(
+                    DebateRow.as_of == session, DebateRow.kind == "regular")).scalar() or 0
         return {"session": session.isoformat() if session else None, "empty": len(ids) if not problem else None,
-                "allowed": not problem, "reason": problem}
+                "allowed": not problem and not running, "reason": problem, "running": running, "debated": debated}
 
     @r.post("/redebate", dependencies=[need])
     async def redebate_run(request: Request):

@@ -24,6 +24,20 @@ def test_groq_text_models_are_the_current_production_ones():
     assert DEFAULT_MODELS["groq_alt"] == "openai/gpt-oss-20b"
 
 
+def test_gemini_models_are_the_ones_still_served():
+    # C45: gemini-2.5-flash / -flash-lite answered 404 on 2026-12-02 (every debate seat came back empty)
+    assert DEFAULT_MODELS["gemini"] == "gemini-3.5-flash"
+    assert DEFAULT_MODELS["gemini_lite"] == "gemini-3.5-flash-lite"
+
+
+def test_seat_schema_is_words_not_json_schema_arrays():
+    # C45: gpt-oss copied the raw optional-field form literally ("size_pct": [0.2, null]); every answer was invalid
+    from stockbot.debate.prompts import _schema
+    text = _schema()
+    assert "[{" not in text and "anyOf" not in text and "$defs" not in text
+    assert '"size_pct": "number 0~1 또는 null"' in text and '"action": "BUY|ADD|HOLD' in text
+
+
 def test_groq_vision_is_in_no_default_chain():
     assert all("groq_vision" not in chain for chain in DEFAULT_CHAINS.values())
 

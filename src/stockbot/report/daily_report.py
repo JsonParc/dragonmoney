@@ -157,7 +157,7 @@ def write_narrative(router, data: ReportData, now: datetime) -> dict[str, str] |
         system="너는 개인 투자자에게 매일 투자 설명회를 하는 애널리스트다. 쉬운 한국어로, 과장 없이, 숫자는 데이터 그대로 쓴다.",
         user=("아래 데이터로 섹션별 2~3문장 해설을 JSON으로 써라. 키: market, news, trend, holdings, proposals.\n\n"
               + render_report(data, None)),
-        max_tokens=1200)
+        max_tokens=3000)
     try:
         obj, _ = complete_json(router, REPORTER_ID, req, Narrative, now)
     except LLMError:

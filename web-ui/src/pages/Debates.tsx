@@ -1,13 +1,39 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type DebateItem, type RedebateStatus } from "../api";
 import { ACTION_KO, PinModal, Toast, useLoad } from "../components";
 
-/** Same as Telegram /redebate: only offered when every debate of the latest session came back empty. */
+/** Same as Telegram /redebate: only offered when every debate of the latest session came back empty.
+ *  While a post-close is debating, shows the progress and refreshes every 15 seconds. */
 function Redebate({ onDone }: { onDone: () => void }) {
   const { data, reload } = useLoad(() => api.get<RedebateStatus>("/redebate"));
   const [asking, setAsking] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [waiting, setWaiting] = useState(false);  // just started: poll until the run shows up and ends
+  const running = !!data?.running;
+  useEffect(() => {
+    if (!running && !waiting) return;
+    const t = window.setInterval(() => { reload(); onDone(); }, 15000);
+    return () => window.clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, waiting]);
+  useEffect(() => { if (running) setWaiting(false); }, [running]);
+  useEffect(() => {  // a run that ended before the first refresh: stop waiting after a minute
+    if (!waiting) return;
+    const t = window.setTimeout(() => setWaiting(false), 60000);
+    return () => window.clearTimeout(t);
+  }, [waiting]);
+  if (running || waiting) {
+    return (
+      <div className="panel">
+        <strong>⏳ 토론 진행 중{data?.session ? ` (${data.session} 장)` : ""}</strong>
+        <p className="muted" style={{ margin: "4px 0 0" }}>
+          지금까지 {data?.debated ?? 0}건 끝났어요. 종목마다 몇 분씩 걸리고, 이 화면은 15초마다 새로 고쳐져요.
+        </p>
+        <Toast text={toast} />
+      </div>
+    );
+  }
   // not offered (static site, answered debates, after the open, ...); the result message stays visible
   if (!data?.allowed) return <Toast text={toast} />;
   return (
@@ -22,6 +48,7 @@ function Redebate({ onDone }: { onDone: () => void }) {
           const r = await api.post<{ message: string }>("/redebate", { pin });
           setAsking(false);
           setToast(r.message);
+          setWaiting(true);
           reload();
           onDone();
         }} />

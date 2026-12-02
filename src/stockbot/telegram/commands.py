@@ -29,7 +29,8 @@ HELP = """명령어
 /costlimit daily|monthly|call|total 금액 (PIN)  /paidseat 좌석 on|off (PIN)  /freeverify gemini|groq 근거|off (PIN)
 /redebate 지난 장 토론이 모두 비었을 때 다음 장 전에 다시 토론 (PIN)
 /perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
-/backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)"""
+/backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)
+/weblogin 웹 관리페이지 일회용 로그인 링크 (PIN, 5분)"""
 
 
 BOT_COMMANDS: list[tuple[str, str]] = [
@@ -61,6 +62,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("backupstatus", "백업 상태"),
     ("unlockweb", "웹 로그인 잠금 해제 (PIN)"),
     ("logoutall", "모든 웹 로그인 끊기 (PIN)"),
+    ("weblogin", "웹 일회용 로그인 링크 (PIN)"),
     ("ask", "봇에게 질문"),
     ("id", "이 채팅의 ID 확인"),
     ("help", "명령어 목록"),
@@ -502,6 +504,8 @@ class CommandService:
                          f"{'구글 드라이브' if res.where == 'drive' else '텔레그램'})" if res.ok else f"백업 실패: {res.error}")
         if cmd == "/unlockweb":
             return self._ask_pin(chat_id, "unlockweb", "", now)
+        if cmd == "/weblogin":
+            return self._ask_pin(chat_id, "weblogin", "", now)
         if cmd == "/logoutall":
             return self._ask_pin(chat_id, "logoutall", "", now)
         if cmd == "/ask":
@@ -532,6 +536,16 @@ class CommandService:
                 return Reply("웹 관리페이지가 실행 중이 아닙니다.")
             auth.unlock()
             return Reply("웹 로그인 잠금을 풀었습니다.")
+        if action == "weblogin":  # C46: works even while someone keeps the password login locked
+            import os
+
+            auth = getattr(self.d, "web_auth", None)
+            if auth is None:
+                return Reply("웹 관리페이지가 실행 중이 아닙니다.")
+            token = auth.issue_link(self.d.session_factory)
+            base = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/") or "(관리페이지 주소)"
+            return Reply(f"🔑 일회용 로그인 링크 (5분, 한 번만, 새로 받으면 이전 링크는 무효):\n{base}/login-link?t={token}\n"
+                         "링크를 열고 '로그인'을 누르세요. 다 쓴 뒤 이 메시지는 지워도 됩니다.")
         if action == "logoutall":
             from stockbot.web.auth import bump_session_version
 
