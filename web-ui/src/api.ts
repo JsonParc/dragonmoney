@@ -66,6 +66,7 @@ export type DebateDetail = {
   shares: Record<string, number>; deadlock: boolean; referee_summary: string;
   persuasion: { persuading_team: string | null; switched_seats: string[] };
   resolved: { action: string; rebuy_price?: number | null; switch_to?: string | null } | null;
+  card_names?: Record<string, string>;  // Korean meaning of the cards this debate used (C47)
 };
 /** /redebate (C45): may the latest session's empty debates run again now? (same check as Telegram) */
 export type RedebateStatus = {

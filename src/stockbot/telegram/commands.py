@@ -27,7 +27,7 @@ HELP = """명령어
 /resetloss 실전 하루 손실 기준 초기화 (PIN)  /resetpeak 고점 대비 손실 기준 초기화 (PIN)
 /cost AI 비용 (원화 한도·잠금)  /costlock AI 비용 잠금  /costunlock manual|restart|recovery (PIN)
 /costlimit daily|monthly|call|total 금액 (PIN)  /paidseat 좌석 on|off (PIN)  /freeverify gemini|groq 근거|off (PIN)
-/redebate 지난 장 토론이 모두 비었을 때 다음 장 전에 다시 토론 (PIN)
+/redebate 지난 장 토론이 모두 비었을 때 다음 장 전에 다시 토론 (PIN)  /cards [토론번호] 카드 기록 보기
 /perf 수익률 요약  /ask 질문 (또는 그냥 질문을 보내세요)
 /backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)
 /weblogin 웹 관리페이지 일회용 로그인 링크 (PIN, 5분)"""
@@ -57,6 +57,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("paidseat", "좌석별 유료 AI 대체 허용 (PIN)"),
     ("freeverify", "무료 AI 키 확인 등록 (PIN)"),
     ("redebate", "빈 토론 다시 하기 (PIN)"),
+    ("cards", "토론 카드 기록 보기"),
     ("perf", "수익률 요약"),
     ("backup", "지금 백업"),
     ("backupstatus", "백업 상태"),
@@ -357,6 +358,52 @@ def debate_text(deps, debate_id: int) -> str:
     return "\n".join(lines)
 
 
+def cards_text(deps, debate_id: int) -> str:
+    """C47 '카드 기록 보기': every round's cards per seat (evidence, own risks, rebuttals) with the Korean meaning,
+    and which cards the debate leaned on most."""
+    from collections import Counter
+
+    from stockbot.debate.cards import CARDS
+
+    with deps.session_factory() as s:
+        r = s.get(DebateRow, debate_id)
+        if r is None:
+            return "토론 기록이 없습니다."
+        res = r.result_json or {}
+
+    def ko(code: str) -> str:
+        return f"{code}({CARDS[code]})" if code in CARDS else code
+
+    lines = [f"🃏 카드 기록 — 토론 #{r.id} {r.ticker} ({r.as_of})"]
+    used: Counter = Counter()
+    for rnd in res.get("rounds", []):
+        if not rnd:
+            continue
+        lines.append(f"\n[라운드 {rnd[0]['round']}]")
+        for o in rnd:
+            if not o.get("valid", True):
+                lines.append(f"- {o['seat_id']}: 응답 실패 (카드 없음)")
+                continue
+            cards, risks, counters = o.get("cards") or [], o.get("risks") or [], o.get("counters") or []
+            used.update(cards)
+            parts = [f"근거 {', '.join(ko(c) for c in cards)}" if cards else "근거 카드 없음"]
+            if risks:
+                parts.append(f"위험 {', '.join(ko(c) for c in risks)}")
+            for c in counters:
+                parts.append(f"반박 {c.get('target')}의 {c.get('card')} → {ko(str(c.get('counter')))}")
+            lines.append(f"- {o['seat_id']} {o['action']}: " + " / ".join(parts))
+    if used:
+        lines.append("\n가장 많이 쓴 근거: " + ", ".join(f"{ko(c)} {n}회" for c, n in used.most_common(5)))
+    else:
+        lines.append("\n이 토론에는 근거 카드가 없습니다.")
+    return "\n".join(lines)
+
+
+def debate_reply(deps, debate_id: int) -> "Reply":
+    """The debate text with a '카드 기록 보기' button (C47)."""
+    return Reply(debate_text(deps, debate_id), buttons=[("🃏 카드 기록 보기", f"cards:{debate_id}")])
+
+
 class CommandService:
     def __init__(self, deps, settings):
         self.d = deps
@@ -489,6 +536,15 @@ class CommandService:
             return self._ask_pin(chat_id, "budget", str(amount), now)
         if cmd == "/liquidate":
             return self._ask_pin(chat_id, "liquidate", "", now)
+        if cmd == "/cards":  # C47: 카드 기록 보기
+            if arg.lstrip("#").isdigit():
+                return Reply(cards_text(self.d, int(arg.lstrip("#"))))
+            with self.d.session_factory() as s:
+                rows = s.execute(select(DebateRow).order_by(DebateRow.id.desc()).limit(9)).scalars().all()
+            if not rows:
+                return Reply("아직 토론이 없습니다.")
+            return Reply("카드 기록을 볼 토론을 고르세요 (또는 /cards 토론번호):",
+                         buttons=[(f"#{r.id} {r.ticker}", f"cards:{r.id}") for r in rows])
         if cmd == "/perf":
             from stockbot.report.perf import perf_text
 
@@ -643,9 +699,11 @@ class CommandService:
                 from stockbot.models import DecisionRow
 
                 dec = s.get(DecisionRow, o.decision_id) if o.decision_id else None
-            return Reply(debate_text(self.d, dec.debate_id) if dec else f"{o.ticker} {o.qty}주 {o.kind}: {o.reason}")
+            return debate_reply(self.d, dec.debate_id) if dec else Reply(f"{o.ticker} {o.qty}주 {o.kind}: {o.reason}")
         if kind == "debate" and arg.isdigit():
-            return Reply(debate_text(self.d, int(arg)))
+            return debate_reply(self.d, int(arg))
+        if kind == "cards" and arg.isdigit():
+            return Reply(cards_text(self.d, int(arg)))
         if kind == "liquidate":
             ok_at = self._liq_ok.pop(chat_id, None)
             if arg != "yes":

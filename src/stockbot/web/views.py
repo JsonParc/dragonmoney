@@ -56,9 +56,18 @@ def debates(deps, limit: int = 20) -> list[dict]:
 
 
 def debate_detail(deps, debate_id: int) -> dict | None:
+    from stockbot.debate.cards import CARDS
+
     with deps.session_factory() as s:
         x = s.get(DebateRow, debate_id)
-        return {"id": x.id, **(x.result_json or {})} if x else None
+        if x is None:
+            return None
+        res = x.result_json or {}
+    # C47 '카드 기록 보기': the Korean meaning of every card this debate used
+    used = {c for rnd in res.get("rounds", []) for o in rnd
+            for c in [*(o.get("cards") or []), *(o.get("risks") or []),
+                      *[k.get(f) for k in (o.get("counters") or []) for f in ("card", "counter")]]}
+    return {"id": x.id, **res, "card_names": {c: CARDS[c] for c in sorted(used) if c in CARDS}}
 
 
 def approvals(deps, now: datetime) -> list[dict]:
