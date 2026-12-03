@@ -1,6 +1,7 @@
 """Continuous news watch for held positions; emergency debates only on cross-verified news (spec §7.1a)."""
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 
 from stockbot.config import trading_halted
@@ -11,6 +12,7 @@ from stockbot.sentiment.impact import TAG_SECTOR_IMPACT, assess
 from stockbot.settings_store import get_kv, set_kv
 
 EMERGENCY_COOLDOWN = timedelta(hours=2)
+log = logging.getLogger(__name__)
 
 
 def ingest_news(deps, now: datetime, held: list[str]) -> int:
@@ -31,8 +33,11 @@ def ingest_news(deps, now: datetime, held: list[str]) -> int:
         items = [assess(i, s) for i, s in zip(items, scores)]
     added = deps.news.add(items)
     deps.verifier.update(now)
-    from stockbot.data.news_memory import update_memos
-    update_memos(deps, now)  # C51: important news is remembered as a one-line memo
+    from stockbot.data import news_memory
+    try:  # C51: important news is remembered as a one-line memo; a failed write never stops the news watch
+        news_memory.update_memos(deps, now)
+    except Exception as e:  # noqa: BLE001 - retried on the next poll (the cluster stays in the 48 h window)
+        log.error(f"news memo update failed: {type(e).__name__}: {e}")
     if ok:
         deps.health.record("news", True, f"{added} new", now)
     return added

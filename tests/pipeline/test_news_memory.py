@@ -75,6 +75,18 @@ def test_unconfirmed_news_is_not_sent_to_telegram():
     assert len(_memos(d)) == 1                       # remembered, just not sent
 
 
+def test_a_failing_memo_write_never_stops_the_news_watch(monkeypatch):
+    # the memo is a record; an emergency debate on confirmed news must still happen if writing it fails
+    import stockbot.data.news_memory as nm
+
+    def boom(*a, **k):
+        raise RuntimeError("db locked")
+    monkeypatch.setattr(nm, "update_memos", boom)
+    d = _deps()
+    d.news_sources[0].queue(news(WAR[0], "cnbc.com"), news(WAR[1], "marketwatch.com"))
+    assert len(NewsWatcher(d).poll(MARKET_OPEN_NOW)) == 1
+
+
 def test_state_export_includes_memos():
     from stockbot.state_file import TABLES
     assert TABLES["news_memos"] is NewsMemoRow
