@@ -103,6 +103,12 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
     def news(min_severity: int = 0, hours: int = 72):
         return views.news(deps, now_fn(), min_severity, hours)
 
+    @r.get("/news/memos", dependencies=[need])
+    def news_memos(limit: int = 50):
+        """C51: the one-line memos of important news the bot keeps after forgetting the raw news."""
+        from stockbot.data.news_memory import recent_memos
+        return recent_memos(deps, max(1, min(limit, 200)))
+
     @r.get("/health", dependencies=[need])
     def health():
         return deps.health.status()

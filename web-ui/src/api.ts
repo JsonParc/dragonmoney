@@ -90,3 +90,8 @@ export type Cluster = {
   id: number; headline: string; tickers: string[]; tags: string[]; verification: "confirmed" | "unconfirmed" | "contradicted";
   independent_sources: number; severity: number; last_seen: string;
 };
+/** C51: one line per important news cluster, kept after the raw news is forgotten (7 days). */
+export type NewsMemo = {
+  id: number; headline: string; tickers: string[]; tags: string[]; severity: number;
+  verification: "confirmed" | "unconfirmed" | "contradicted"; sources: number; first_seen: string; last_seen: string;
+};
