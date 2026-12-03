@@ -70,6 +70,22 @@ class NewsClusterRow(Base):
     severity: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class NewsMemoRow(Base):
+    """C51: one line per important news cluster, kept after the raw news is forgotten (7 days). Its own copy of
+    every field: no link to news_clusters, which is deleted."""
+    __tablename__ = "news_memos"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    cluster_id: Mapped[int] = mapped_column(Integer, unique=True)
+    first_seen: Mapped[_dt] = mapped_column(DateTime)
+    last_seen: Mapped[_dt] = mapped_column(DateTime, index=True)
+    tickers: Mapped[list] = mapped_column(JSON, default=list)
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    severity: Mapped[int] = mapped_column(Integer, default=0)
+    verification: Mapped[str] = mapped_column(String)
+    sources: Mapped[int] = mapped_column(Integer, default=1)
+    headline: Mapped[str] = mapped_column(Text)
+
+
 class LLMCall(Base):
     __tablename__ = "llm_calls"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

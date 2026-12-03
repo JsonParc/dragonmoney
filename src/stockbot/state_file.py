@@ -31,6 +31,7 @@ TABLES: dict[str, type] = {
     "paper_positions": m.PaperPosition,
     "paper_cash": m.PaperCash,
     "orders": m.OrderRow,
+    "news_memos": m.NewsMemoRow,  # C51: the bot's memory of important news
 }
 CACHE_TABLES: dict[str, type] = {"llm_calls": m.LLMCall}
 

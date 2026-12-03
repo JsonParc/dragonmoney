@@ -28,11 +28,12 @@ def test_war_news_triggers_emergency_sell_during_market():
     assert len(ids) == 1 and filled_sells(d, "NVDA") == 1
 
 
-def test_unconfirmed_rumor_only_notifies():
+def test_unconfirmed_rumor_waits_quietly():
+    # C51: news itself is no longer sent to Telegram; only the emergency debate it may trigger is
     d = _deps_holding_nvda()
     d.news_sources[0].queue(news("Nvidia factory destroyed in war strike", "smallblog.net"))
     assert NewsWatcher(d).poll(MARKET_OPEN_NOW) == []
-    assert any(m.text.startswith("확인 중") for m in d.notifier.messages)
+    assert not any(m.text.startswith("확인 중") for m in d.notifier.messages)
     later = MARKET_OPEN_NOW + timedelta(minutes=10)
     d.clock.now = later
     d.news_sources[0].queue(news("Nvidia factory destroyed in war strike, company confirms", "cnbc.com", clock=d.clock),

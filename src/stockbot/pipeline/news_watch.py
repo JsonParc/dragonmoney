@@ -31,6 +31,8 @@ def ingest_news(deps, now: datetime, held: list[str]) -> int:
         items = [assess(i, s) for i, s in zip(items, scores)]
     added = deps.news.add(items)
     deps.verifier.update(now)
+    from stockbot.data.news_memory import update_memos
+    update_memos(deps, now)  # C51: important news is remembered as a one-line memo
     if ok:
         deps.health.record("news", True, f"{added} new", now)
     return added
@@ -74,11 +76,7 @@ class NewsWatcher:
             targets = [t for t in held if self._relevant(c, t)]
             if not targets:
                 continue
-            if c.verification == "unconfirmed":
-                if not self._kv(f"notified_cluster:{c.id}"):
-                    self._set(f"notified_cluster:{c.id}", True)
-                    d.notifier.send(f"확인 중: [미확인·출처 {c.independent_sources}곳] {c.headline}\n"
-                                    f"관련 보유: {', '.join(targets)} — 다른 매체에서 확인되면 긴급 토론을 엽니다.")
+            if c.verification == "unconfirmed":  # C51: waits quietly (no Telegram); confirmed later -> debate
                 continue
             for t in targets:
                 if self._kv(f"emergency_done:{c.id}:{t}"):
