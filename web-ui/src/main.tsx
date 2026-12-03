@@ -11,6 +11,8 @@ import Debates from "./pages/Debates";
 import DebateDetail from "./pages/DebateDetail";
 import Approvals from "./pages/Approvals";
 import News from "./pages/News";
+import CardBot from "./pages/CardBot";
+import CardDebateDetail from "./pages/CardDebateDetail";
 import Settings from "./pages/Settings";
 
 function StaticBanner({ onLoaded }: { onLoaded: () => void }) {
@@ -64,6 +66,8 @@ function App() {
         <Route path="/debates/:id" element={<DebateDetail />} />
         <Route path="/approvals" element={<Approvals onChange={refresh} />} />
         <Route path="/news" element={<News />} />
+        <Route path="/card" element={<CardBot />} />
+        <Route path="/card/debates/:id" element={<CardDebateDetail />} />
         <Route path="/settings" element={<Settings onChange={refresh} />} />
       </Routes>
       <Tabs pending={dash?.pending_count ?? 0} />

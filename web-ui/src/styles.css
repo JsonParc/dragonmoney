@@ -60,7 +60,14 @@ a { color: inherit; }
 /* bottom tabs */
 .tabs { position: fixed; bottom: 0; left: 0; right: 0; z-index: 10; display: flex; justify-content: center;
   background: var(--surface); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
-.tabs nav { display: grid; grid-template-columns: repeat(5, 1fr); width: 100%; max-width: 480px; }
+.tabs nav { display: grid; grid-template-columns: repeat(6, 1fr); width: 100%; max-width: 520px; }
+/* C53 card bot */
+.chip { display: inline-block; padding: 1px 7px; margin: 2px 4px 2px 0; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); }
+.chip.plus { color: var(--up); border-color: var(--up); }
+.chip.minus { color: var(--down); border-color: var(--down); }
+.duo { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.graph-wrap { overflow-x: auto; }
+.graph-wrap svg text { fill: var(--ink); font-size: 10px; }
 .tabs a { position: relative; text-align: center; padding: 12px 4px 14px; font-size: 0.8125rem; text-decoration: none; color: var(--muted); }
 .tabs a.active { color: var(--ink); font-weight: 600; }
 .tabs a.active::before { content: ""; position: absolute; top: 0; left: 28%; right: 28%; height: 3px; border-radius: 0 0 3px 3px; background: var(--chart); }

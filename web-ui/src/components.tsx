@@ -46,7 +46,7 @@ export function StatusStrip({ mode, failing }: { mode?: Mode; failing?: string[]
 }
 
 export function Tabs({ pending }: { pending: number }) {
-  const items = [["/", "홈"], ["/debates", "토론"], ["/approvals", "승인"], ["/news", "뉴스"], ["/settings", "설정"]];
+  const items = [["/", "홈"], ["/debates", "토론"], ["/card", "카드"], ["/approvals", "승인"], ["/news", "뉴스"], ["/settings", "설정"]];
   return (
     <div className="tabs">
       <nav>

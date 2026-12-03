@@ -80,7 +80,7 @@ def summary(main, card, now: datetime) -> dict:
     return {
         "started": since.isoformat() if since else None, "start_equity": start,
         "card": {"cash": c_cash, "equity": c_eq, "return": ret(c_eq),
-                 "positions": [p.model_dump() | {"pnl_pct": p.pnl_pct} for p in c_pos.values()]},
+                 "positions": [p.model_dump() | {"pnl_pct": p.pnl_pct, "value": p.value} for p in c_pos.values()]},
         "main": {"cash": m_cash, "equity": m_eq, "return": ret(m_eq)},
         "debates": len(pairs), "compared": len(both),
         "agree_rate": (sum(c.direction == m.direction for c, m in both) / len(both)) if both else None,

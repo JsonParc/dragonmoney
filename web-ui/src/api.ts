@@ -90,6 +90,40 @@ export type Cluster = {
   id: number; headline: string; tickers: string[]; tags: string[]; verification: "confirmed" | "unconfirmed" | "contradicted";
   independent_sources: number; severity: number; last_seen: string;
 };
+/** C53 card bot: its own paper balance, compared with the main bot from the same start. */
+export type CardSummary = {
+  started: string | null; start_equity: number | null;
+  card: { cash: number; equity: number; return: number | null; positions: Position[] };
+  main: { cash: number; equity: number; return: number | null };
+  debates: number; compared: number; agree_rate: number | null;
+  card_hits: number; card_graded: number; main_hits: number; main_graded: number;
+  tokens_main: number | null; tokens_card: number | null; note: string;
+};
+export type CardBot = {
+  summary: CardSummary; weights: Record<string, number>;
+  curves: { card: { date: string; equity: number }[]; main: { date: string; equity: number }[] };
+};
+export type CardDebateItem = {
+  id: number; ticker: string; as_of: string; kind: string; direction: string | null; deadlock: boolean;
+  main_id: number | null; main_direction: string | null; agree: boolean | null; ret: number | null;
+};
+export type CardPlay = { id: string; card: string; sign: "+" | "-"; power: number; term: "short" | "mid" };
+export type CardOpinion = {
+  seat_id: string; team: "chart" | "news"; round: number; valid: boolean; action: string; confidence: number;
+  plays: CardPlay[]; chains: string[][]; replies: { to: string; rel: string; card: string | null }[];
+  fail?: string | null; error?: string | null;
+};
+export type GraphNode = {
+  id: string; kind: "seat" | "card"; round: number; seat: string; team: string;
+  action?: string; confidence?: number; card?: string; sign?: string; power?: number; term?: string;
+};
+export type GraphEdge = { src: string; dst: string; kind: "plays" | "chain" | "reply" | "carry"; rel?: string; card?: string };
+export type CardDebate = {
+  id: number; ticker: string; as_of: string; direction: string | null; deadlock: boolean;
+  card_rounds: CardOpinion[][]; graph: { nodes: GraphNode[]; edges: GraphEdge[] };
+  calls: number | null; output_tokens: number | null; explanation: string;
+  main: { id: number; direction: string | null } | null; card_names: Record<string, string>;
+};
 /** C51: one line per important news cluster, kept after the raw news is forgotten (7 days). */
 export type NewsMemo = {
   id: number; headline: string; tickers: string[]; tags: string[]; severity: number;

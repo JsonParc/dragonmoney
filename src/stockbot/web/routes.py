@@ -109,6 +109,43 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
         from stockbot.data.news_memory import recent_memos
         return recent_memos(deps, max(1, min(limit, 200)))
 
+    def _card():
+        from stockbot.cardbot_view import OFF
+
+        card = getattr(deps, "card", None)
+        if card is None:
+            raise HTTPException(404, OFF)
+        return card
+
+    @r.get("/card", dependencies=[need])
+    def card_summary():
+        """C53: the card bot's balance next to the main bot's, both equity curves, its seat weights."""
+        from stockbot import cardbot_view as v
+        card = _card()
+        return {"summary": v.summary(deps, card, now_fn()), "curves": v.equity_curves(deps, card),
+                "weights": v.weights(card)}
+
+    @r.get("/card/debates", dependencies=[need])
+    def card_debates(limit: int = 30):
+        from stockbot.cardbot_view import debates as card_list
+        return card_list(deps, _card(), max(1, min(limit, 200)))
+
+    @r.get("/card/debates/{debate_id}", dependencies=[need])
+    def card_debate(debate_id: int):
+        from stockbot.cardbot_view import debate as card_one
+        from stockbot.debate.cards import CARDS
+        d = card_one(deps, _card(), debate_id)
+        if d is None:
+            raise HTTPException(404, "카드 토론 기록이 없습니다.")
+        used = {n["card"] for n in d["graph"]["nodes"] if n.get("kind") == "card"}
+        used |= {e["card"] for e in d["graph"]["edges"] if e.get("card")}
+        return {**d, "card_names": {c: CARDS[c] for c in sorted(used) if c in CARDS}}
+
+    @r.post("/card/debates/{debate_id}/explain", dependencies=[need])
+    def card_explain(debate_id: int):
+        from stockbot.cardbot_view import explain
+        return {"text": explain(deps, _card(), debate_id, now_fn())}
+
     @r.get("/health", dependencies=[need])
     def health():
         return deps.health.status()
