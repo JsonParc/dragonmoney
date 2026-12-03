@@ -28,6 +28,7 @@ LATEST_START = timedelta(hours=1)  # no card post-close later than this before t
 REASON_RESERVE = "카드 봇 무료 예비분 보호"
 REASON_AI_OUT = "AI 한도: 오늘 카드 토론 중단"
 STARTED_KEY = "card:started_at"
+START_EQUITY_KEY = "card:start_equity"
 
 
 class SilentNotifier:
@@ -160,16 +161,9 @@ def clone_from_main(card: CardDeps, now: datetime) -> None:
 
     from stockbot import models
     from stockbot.db import init_db
-    from stockbot.pipeline.context import PriceMarket, priced_positions
 
     main = card.main
-    cfg = main.runtime()
-    pos = priced_positions(main, PriceMarket(main.prices, _last_session(now)))
-    if cfg.mode.broker == "real":
-        cash = max(0.0, cfg.budget_usd - sum(p.qty * p.avg_price for p in pos.values()))
-    else:
-        cash = main.broker.cash()
-    equity = cash + sum(p.value for p in pos.values())
+    cash, pos, equity = bot_equity(main, now)
     try:
         peak = max(float(main.broker.peak_equity()), equity)
     except Exception:  # noqa: BLE001
@@ -186,8 +180,23 @@ def clone_from_main(card: CardDeps, now: datetime) -> None:
         for seat, ema, weight, n in scores:
             s.add(models.SeatScore(seat_id=seat, ema=ema, weight=weight, n=n))
         set_kv(s, STARTED_KEY, now.isoformat())
+        set_kv(s, START_EQUITY_KEY, equity)  # both bots start from this value (returns are compared from it)
         s.commit()
     card.sync_runtime()
+
+
+def bot_equity(deps, now: datetime):
+    """(cash, priced holdings, equity) of a bot as /positions values it. Real mode: the bot's share (cash = the
+    budget not in stock, not the whole account)."""
+    from stockbot.pipeline.context import PriceMarket, priced_positions
+
+    cfg = deps.runtime()
+    pos = priced_positions(deps, PriceMarket(deps.prices, _last_session(now)))
+    if cfg.mode.broker == "real":
+        cash = max(0.0, cfg.budget_usd - sum(p.qty * p.avg_price for p in pos.values()))
+    else:
+        cash = deps.broker.cash()
+    return cash, pos, cash + sum(p.value for p in pos.values())
 
 
 def started(card: CardDeps) -> bool:

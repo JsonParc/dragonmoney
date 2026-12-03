@@ -29,10 +29,14 @@ HELP = """명령어
 /costlimit daily|monthly|call|total 금액 (PIN)  /paidseat 좌석 on|off (PIN)  /freeverify gemini|groq 근거|off (PIN)
 /redebate 지난 장 토론이 모두 비었을 때 다음 장 전에 다시 토론 (PIN)  /cards [토론번호] 카드 기록 보기
 /perf 수익률 요약·그래프  /perf 1m|3m|6m|12m|전체  /perf 2026-12-01~2027-03-31 (직접 지정)
+/card 카드 봇 (기존 봇과 비교)  /cardpos 카드 봇 보유  /carddebates [번호] 카드 토론  /cardgraph 번호 그래프
+/explain 번호 카드 토론 자연어 설명  /cardreset 카드 봇을 기존 봇 지금 상태에서 다시 시작 (PIN)
 /ask 질문 (또는 그냥 질문을 보내세요)
 /backup 지금 백업  /backupstatus 백업 상태  /unlockweb 웹 로그인 잠금 해제 (PIN)  /logoutall 모든 웹 로그인 끊기 (PIN)
 /weblogin 웹 관리페이지 일회용 로그인 링크 (PIN, 5분)"""
 
+
+CARD_COMMANDS = ("/card", "/cardpos", "/carddebates", "/cardgraph", "/explain", "/cardreset")
 
 BOT_COMMANDS: list[tuple[str, str]] = [
     ("status", "봇 상태와 자산"),
@@ -60,6 +64,12 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("redebate", "빈 토론 다시 하기 (PIN)"),
     ("cards", "토론 카드 기록 보기"),
     ("perf", "수익률·그래프 (1m 3m 6m 12m 전체 날짜~날짜)"),
+    ("card", "카드 봇 요약 (기존 봇과 비교)"),
+    ("cardpos", "카드 봇 보유 종목"),
+    ("carddebates", "카드 토론 목록·보기"),
+    ("cardgraph", "카드 토론 그래프"),
+    ("explain", "카드 토론 자연어 설명"),
+    ("cardreset", "카드 봇 다시 시작 (PIN)"),
     ("backup", "지금 백업"),
     ("backupstatus", "백업 상태"),
     ("unlockweb", "웹 로그인 잠금 해제 (PIN)"),
@@ -553,6 +563,8 @@ class CommandService:
                 return Reply("아직 토론이 없습니다.")
             return Reply("카드 기록을 볼 토론을 고르세요 (또는 /cards 토론번호):",
                          buttons=[(f"#{r.id} {r.ticker}", f"cards:{r.id}") for r in rows])
+        if cmd in CARD_COMMANDS:  # C53 card bot
+            return self._card(chat_id, cmd, arg.lstrip("#"), now)
         if cmd == "/perf":  # C48: /perf [1m|3m|6m|12m|전체|날짜~날짜] with a chart image
             from stockbot.report.perf import perf_reply
 
@@ -576,6 +588,44 @@ class CommandService:
         if cmd == "/ask":
             return self._ask(arg, now) if arg else Reply("사용법: /ask 질문")
         return Reply("알 수 없는 명령입니다.\n" + HELP)
+
+    def _card(self, chat_id: int, cmd: str, arg: str, now: datetime) -> Reply:
+        from stockbot import cardbot_view as v
+
+        card = getattr(self.d, "card", None)
+        if card is None:
+            return Reply(v.OFF)
+        if cmd == "/card":
+            return Reply(v.summary_text(self.d, card, now))
+        if cmd == "/cardpos":
+            return Reply(v.positions_text(card, now))
+        if cmd == "/cardreset":
+            return self._ask_pin(chat_id, "cardreset", "", now)
+        if cmd == "/carddebates" and not arg:
+            rows = v.debates(self.d, card, limit=9)
+            if not rows:
+                return Reply("아직 카드 토론이 없습니다.")
+            return Reply("볼 카드 토론을 고르세요 (또는 /carddebates 번호):",
+                         buttons=[(f"#{r['id']} {r['ticker']} {r['as_of'][5:]}", f"carddebate:{r['id']}") for r in rows])
+        if not arg.isdigit():
+            return Reply(f"사용법: {cmd} 토론번호")
+        return self._card_view({"/carddebates": "carddebate", "/cardgraph": "cardgraph",
+                                "/explain": "explain"}[cmd], int(arg), now)
+
+    def _card_view(self, kind: str, did: int, now: datetime) -> Reply:
+        from stockbot import cardbot_view as v
+
+        card = getattr(self.d, "card", None)
+        if card is None:
+            return Reply(v.OFF)
+        if kind == "cardgraph":
+            return Reply(v.graph_text(self.d, card, did))
+        if kind == "explain":
+            return Reply(v.explain(self.d, card, did, now))
+        text = v.debate_text(self.d, card, did)
+        if text == v.NO_DEBATE:
+            return Reply(text)
+        return Reply(text, buttons=[("🕸 그래프", f"cardgraph:{did}"), ("🗣 자연어로 설명", f"explain:{did}")])
 
     def _ask_pin(self, chat_id: int, action: str, arg: str, now: datetime) -> Reply:
         self._pin_wait[chat_id] = (action, arg, now)
@@ -616,6 +666,11 @@ class CommandService:
 
             bump_session_version(self.d.session_factory)
             return Reply("모든 웹 로그인을 끊었습니다. 다시 로그인해야 합니다. 비밀번호가 새었다면 STOCKBOT_WEB_PASSWORD도 바꾸세요.")
+        if action == "cardreset":
+            from stockbot.cardbot import reset_card_bot
+
+            card = getattr(self.d, "card", None)
+            return Reply(reset_card_bot(card, now) if card is not None else "카드 봇이 꺼져 있습니다.")
         if action == "liquidate":
             self._liq_ok[chat_id] = now
             return Reply("정말 전량 매도할까요?", buttons=[("예", "liquidate:yes"), ("아니오", "liquidate:no")])
@@ -713,6 +768,8 @@ class CommandService:
             return debate_reply(self.d, int(arg))
         if kind == "cards" and arg.isdigit():
             return Reply(cards_text(self.d, int(arg)))
+        if kind in ("carddebate", "cardgraph", "explain") and arg.isdigit():  # C53
+            return self._card_view(kind, int(arg), now)
         if kind == "liquidate":
             ok_at = self._liq_ok.pop(chat_id, None)
             if arg != "yes":
