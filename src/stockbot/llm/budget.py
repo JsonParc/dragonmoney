@@ -100,6 +100,11 @@ def _kst(now: datetime) -> tuple[str, str]:
     return k.date().isoformat(), k.strftime("%Y-%m")
 
 
+def _free_count(s, kst_day: str) -> int:
+    return s.execute(select(func.count(LLMSpend.id)).where(
+        LLMSpend.kst_date == kst_day, LLMSpend.free_status == FREE_VERIFIED)).scalar_one()
+
+
 def _parse_time(v) -> datetime | None:
     if not isinstance(v, str):
         return None
@@ -283,6 +288,11 @@ class BudgetTracker:
             s.commit()
         return had
 
+    def free_calls_today(self, now: datetime) -> int:
+        """C53: verified-free calls of this KST day (the count the free daily limit is checked against)."""
+        with self._sf() as s:
+            return _free_count(s, _kst(now)[0])
+
     # ------------------------------------------------------------ reserve / finish
     def reserve(self, seat: str, client: LLMClient, req: LLMRequest, now: datetime, attempt: int = 0) -> Reservation:
         """Reserve one attempt's worst case, atomically against every limit and lock. Raises CostBlocked."""
@@ -308,9 +318,7 @@ class BudgetTracker:
                     raise CostBlocked(f"AI 비용 {name} 한도: {won(sums[key])} + 이번 호출 최대 "
                                       f"{won(q.reserved_krw)} > {won(cap)}")
             if q.free_status == FREE_VERIFIED:
-                n = s.execute(select(func.count(LLMSpend.id)).where(
-                    LLMSpend.kst_date == day, LLMSpend.free_status == FREE_VERIFIED)).scalar_one()
-                if n >= cfg.free_daily_calls:
+                if _free_count(s, day) >= cfg.free_daily_calls:
                     raise CostBlocked(f"무료 호출 하루 횟수 한도 {cfg.free_daily_calls}회 도달")
             row = LLMSpend(month=month, provider=client.provider, model=client.model, cost_usd=0.0,
                            at=_utc_naive(now), call_id=uuid.uuid4().hex, seq=seq, state="reserved", seat_id=seat,

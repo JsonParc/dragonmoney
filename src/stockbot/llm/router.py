@@ -46,6 +46,8 @@ DEFAULT_CHAINS: dict[str, list[str]] = {
     "reporter": ["gemini", "groq", "gemini_lite"],
 }
 PAID_TAIL = ["openai", "anthropic"]
+# C53: the card bot asks as "card:<seat>": that seat's chain, free providers only, its own name in the cost ledger
+CARD_PREFIX = "card:"
 
 # C49 rate limits. The 8 seats ask at once; free tiers allow little per minute (Groq: 8,000 tokens a minute per
 # model) or per day (Gemini 3.5 Flash free: 20 requests). A short wait the provider asks for is waited out on the
@@ -83,6 +85,8 @@ class LLMRouter:
             self._parked[id(client)] = self.clock() + timedelta(seconds=seconds)
 
     def _paid_allowed(self, seat_id: str) -> bool:
+        if seat_id.startswith(CARD_PREFIX):  # C53: the card bot is free-only, whatever paid_seats says
+            return False
         try:
             return seat_id in self.budget.config().paid_seats
         except Exception:  # noqa: BLE001 - unreadable: no paid call (fail closed)
@@ -97,7 +101,7 @@ class LLMRouter:
 
     def _ordered(self, seat_id: str, now: datetime) -> list[LLMClient]:
         """Verified-free providers first (in chain order), then paid ones only for a selected seat."""
-        chain = self.chains.get(seat_id, [])
+        chain = self.chains.get(seat_id) or self.chains.get(seat_id.removeprefix(CARD_PREFIX), [])
         frees = [c for c in chain if self._is_free(c, now)]
         paids = [c for c in chain if c not in frees] if self._paid_allowed(seat_id) else []
         return frees + paids
