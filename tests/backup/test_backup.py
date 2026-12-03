@@ -122,7 +122,8 @@ def test_maintenance_prunes_old_llm_cache_only_when_enabled(deps, tmp_path):
 
 def test_old_news_archived_then_deleted_when_db_is_big(deps, tmp_path):
     drive = FakeDrive()
-    svc = BackupService(deps, drive=drive, work_dir=tmp_path, max_db_bytes=1, news_keep_days=180)
+    svc = BackupService(deps, drive=drive, work_dir=tmp_path, max_db_bytes=1, news_keep_days=180,
+                        forget_news_days=None)  # C51 forgetting off: the archive path on its own
     svc.maintenance(NOW)
     archives = drive.list("folder1", "archive-news-")
     assert len(archives) == 1
@@ -133,7 +134,8 @@ def test_old_news_archived_then_deleted_when_db_is_big(deps, tmp_path):
 
 
 def test_old_news_kept_if_archive_upload_fails(deps, tmp_path):
-    svc = BackupService(deps, drive=FakeDrive(fail=True), work_dir=tmp_path, max_db_bytes=1, news_keep_days=180)
+    svc = BackupService(deps, drive=FakeDrive(fail=True), work_dir=tmp_path, max_db_bytes=1, news_keep_days=180,
+                        forget_news_days=None)
     svc.maintenance(NOW)
     with deps.session_factory() as s:
         assert s.query(NewsRow).count() == 3

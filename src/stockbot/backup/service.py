@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,8 +20,10 @@ from sqlalchemy import delete, select
 from stockbot.backup.snapshot import engine_of, make_snapshot
 from stockbot.market_calendar import KST
 from stockbot.models import LLMCall, NewsClusterRow, NewsRow
+from stockbot.secrets_filter import redact
 from stockbot.settings_store import get_kv, set_kv
 
+log = logging.getLogger(__name__)
 FOLDER = "dragonmoney-backups"
 TELEGRAM_MAX_BYTES = 45 * 1024 * 1024  # Telegram bots may upload up to 50 MB
 STATUS_KEY = "backup_status"
@@ -45,8 +48,10 @@ def _mb(n: int | float) -> str:
 
 class BackupService:
     def __init__(self, deps, drive=None, docs=None, work_dir: Path = Path("data/backup_tmp"), keep: int = 8,
-                 prune_llm_days: int | None = None, max_db_bytes: int = 800 * 1024 * 1024, news_keep_days: int = 180):
+                 prune_llm_days: int | None = None, max_db_bytes: int = 800 * 1024 * 1024, news_keep_days: int = 180,
+                 forget_news_days: int | None = 7):
         self.d = deps
+        self.forget_news_days = forget_news_days  # C51: None keeps raw news (then only the big-DB archive applies)
         self.drive = drive
         self.docs = docs
         self.work_dir = Path(work_dir)
@@ -104,15 +109,21 @@ class BackupService:
             c.exec_driver_sql("VACUUM")
 
     def maintenance(self, now: datetime) -> dict:
-        out = {"llm_pruned": 0, "news_archived": 0}
+        out = {"llm_pruned": 0, "news_archived": 0, "news_forgotten": 0}
         if self.prune_llm_days:
             cutoff = _naive(now) - timedelta(days=self.prune_llm_days)
             with self.d.session_factory() as s:
                 out["llm_pruned"] = s.execute(delete(LLMCall).where(LLMCall.created_at < cutoff)).rowcount or 0
                 s.commit()
+        if self.forget_news_days:  # C51: raw news forgotten (important ones stay as memos); never blocks the rest
+            try:
+                from stockbot.data.news_memory import forget_old_news
+                out["news_forgotten"] = forget_old_news(self.d, now, self.forget_news_days)["items"]
+            except Exception as e:  # noqa: BLE001
+                log.error(redact(f"forgetting old news failed: {type(e).__name__}: {e}"))
         if self.db_bytes() > self.max_db_bytes:
             out["news_archived"] = self._archive_news(now)
-        if out["llm_pruned"] or out["news_archived"]:
+        if out["llm_pruned"] or out["news_archived"] or out["news_forgotten"]:
             self._vacuum()
         return out
 
