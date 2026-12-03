@@ -82,6 +82,28 @@ def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinio
     system = (f"너는 미국 주식 매매 토론에 참여한 {'차트팀' if seat.team == Team.CHART else '뉴스팀'}의 "
               f"'{seat.role_ko}'다.\n{seat.persona}\n\n" + _RULES.format(allowed=allowed, schema=_schema(), horizon=horizon)
               + "\n\n카드 목록:\n" + vocabulary_text())
+    lines = evidence_lines(seat, ctx)
+    if round >= 1 and prior:
+        lines.append(f"\n[직전 라운드 의견 — 반박 라운드 {round}]")
+        for o in prior:
+            team = "차트팀" if o.team == Team.CHART else "뉴스팀"
+            status = "" if o.valid else " (무효)"
+            cards = f" [카드 {', '.join(o.cards)}]" if o.cards else ""
+            lines.append(f"- {o.seat_id} ({team}){status}: {o.action} 확신 {o.confidence:.2f}{cards} — {o.rationale}")
+        lines.append("상대 팀 근거를 검토하고 최종 입장을 JSON으로 다시 제출하라.")
+    return finish_request(seat, ctx, system, lines, SEAT_MAX_TOKENS)
+
+
+def finish_request(seat: Seat, ctx: "DebateContext", system: str, lines: list[str], max_tokens: int) -> LLMRequest:
+    user = "\n".join(lines)
+    if ctx.anonymize:
+        user = _anon(user, ctx.ticker, ctx.as_of.isoformat())
+    image = ctx.chart_png if (seat.uses_image and seat.team == Team.CHART) else None
+    return LLMRequest(system=system, user=user, image_png=image, max_tokens=max_tokens)
+
+
+def evidence_lines(seat: Seat, ctx: "DebateContext") -> list[str]:
+    """What a seat sees about the stock (its team's inputs only). Shared by the real and the card debate (C53)."""
     lines = [f"종목: {ctx.ticker} ({ctx.sector})", f"기준일: {ctx.as_of.isoformat()}", f"현재가: {ctx.last_price:.2f}",
              f"토론 종류: {'긴급 토론' if ctx.kind == 'emergency' else '정기 토론'}"]
     if ctx.product_note:
@@ -123,19 +145,7 @@ def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinio
                                separators=(",", ":")))
     if ctx.scoreboard_text:
         lines.append("\n[점수판]\n" + ctx.scoreboard_text)
-    if round >= 1 and prior:
-        lines.append(f"\n[직전 라운드 의견 — 반박 라운드 {round}]")
-        for o in prior:
-            team = "차트팀" if o.team == Team.CHART else "뉴스팀"
-            status = "" if o.valid else " (무효)"
-            cards = f" [카드 {', '.join(o.cards)}]" if o.cards else ""
-            lines.append(f"- {o.seat_id} ({team}){status}: {o.action} 확신 {o.confidence:.2f}{cards} — {o.rationale}")
-        lines.append("상대 팀 근거를 검토하고 최종 입장을 JSON으로 다시 제출하라.")
-    user = "\n".join(lines)
-    if ctx.anonymize:
-        user = _anon(user, ctx.ticker, ctx.as_of.isoformat())
-    image = ctx.chart_png if (seat.uses_image and seat.team == Team.CHART) else None
-    return LLMRequest(system=system, user=user, image_png=image, max_tokens=SEAT_MAX_TOKENS)
+    return lines
 
 
 def referee_prompt(ctx: "DebateContext", final: list[Opinion], direction: str | None, deadlock: bool) -> LLMRequest:
