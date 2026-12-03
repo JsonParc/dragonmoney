@@ -13,6 +13,7 @@ from stockbot.data.prices import MACRO_TICKERS, SECTOR_ETFS
 from stockbot.debate.engine import save_result, DebateResult
 from stockbot.market_calendar import next_trading_day, trading_session
 from stockbot.pipeline.context import PriceMarket, build_context, portfolio_view, relevant_clusters
+from stockbot.pipeline import urgency
 from stockbot.pipeline.news_watch import ingest_news
 from stockbot.pipeline.stop_alerts import notify_stop_loss_decided, notify_stop_loss_updates
 from stockbot.risk.guards import check_churn, check_consecutive_losses, check_daily_limits
@@ -266,6 +267,10 @@ class DailyCycle:
         self._refresh(session_date, now, held)
         d.scoreboard.grade_due(session_date, d.prices.close_on)
         d.scoreboard.fill_horizons(session_date, d.prices.close_on)
+        try:  # C54: was each emergency candidate really urgent? (tunes the news-tag weights)
+            urgency.grade_candidates(d, session_date)
+        except Exception as e:  # noqa: BLE001 - retried next post-close; never blocks stop-losses or orders
+            log.error(redact(f"emergency candidate grading failed: {type(e).__name__}: {e}"))
         mkt = PriceMarket(d.prices, session_date)
         pf = portfolio_view(d, mkt)
 

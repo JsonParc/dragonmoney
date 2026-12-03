@@ -8,6 +8,7 @@ from stockbot.config import trading_halted
 from stockbot.data.news import map_tickers
 from stockbot.data.universe import sector_of
 from stockbot.market_calendar import KST, is_market_open
+from stockbot.pipeline import urgency
 from stockbot.sentiment.impact import TAG_SECTOR_IMPACT, assess
 from stockbot.settings_store import get_kv, set_kv
 
@@ -75,45 +76,46 @@ class NewsWatcher:
         as_of = now.astimezone(KST).date()
         mkt = PriceMarket(d.prices, as_of)
         debates: list[int] = []
-        for c in sorted(clusters, key=lambda c: -c.severity):
-            if c.severity < cfg.severity_threshold or c.verification == "contradicted":
+        # C54: every confirmed story x related holding is a candidate (unconfirmed news still waits quietly);
+        # at most emergency_daily_max debates a KST day, highest learned priority first
+        live = urgency.record_candidates(d, clusters, held, now)
+        for cand in urgency.ranked(d, live, cfg.severity_threshold):
+            if urgency.slots_used(d, now) >= cfg.emergency_daily_max:
+                break
+            t = cand.ticker
+            if self._kv(f"emergency_done:{cand.cluster_id}:{t}"):
                 continue
-            targets = [t for t in held if self._relevant(c, t)]
-            if not targets:
+            last = self._kv(f"last_emergency:{t}")
+            if last and now - datetime.fromisoformat(last) < EMERGENCY_COOLDOWN:
                 continue
-            if c.verification == "unconfirmed":  # C51: waits quietly (no Telegram); confirmed later -> debate
+            if trading_halted(d.runtime()):  # /stop arrived during this poll: no further debate
+                return debates
+            pf = portfolio_view(d, mkt)
+            try:
+                did, result, intents = run_debate(d, t, as_of, "emergency", pf, mkt, cfg, news_as_of=now)
+            except Exception as e:
+                d.health.record("debate", False, f"emergency {t}: {e}", now)
                 continue
-            for t in targets:
-                if self._kv(f"emergency_done:{c.id}:{t}"):
-                    continue
-                last = self._kv(f"last_emergency:{t}")
-                if last and now - datetime.fromisoformat(last) < EMERGENCY_COOLDOWN:
-                    continue
-                if trading_halted(d.runtime()):  # /stop arrived during this poll: no further debate
-                    return debates
-                pf = portfolio_view(d, mkt)
-                try:
-                    did, result, intents = run_debate(d, t, as_of, "emergency", pf, mkt, cfg, news_as_of=now)
-                except Exception as e:
-                    d.health.record("debate", False, f"emergency {t}: {e}", now)
-                    continue
-                if not any(o.valid for o in result.rounds[-1]):
-                    continue  # nobody answered: retry on the next poll
-                self._set(f"emergency_done:{c.id}:{t}", True)
-                self._set(f"last_emergency:{t}", now.isoformat())
-                debates.append(did)
-                cfg = d.runtime()  # fresh: a /stop or pause during the debate applies to its orders
-                out = apply_risk(intents, pf, mkt, cfg.budget_usd, cfg.risk, cfg.mode,
-                                 circuit_breaker_tripped(pf, cfg.risk), cfg.active_rules())
-                sells = [i for i in out.accepted if i.side == "sell"]
-                buys = [i for i in out.accepted if i.side == "buy"]
-                action = result.resolved.action.value if result.resolved else "결정 없음"
-                if is_market_open(now) and sells:
-                    res = d.executor.execute_now(sells, now)
-                    done = ", ".join(f"{r.ticker} {r.fill_qty}주 {r.status}" for r in res)
-                    d.executor.stage(buys, cfg.mode, cfg.rebuy_auto, next_open_after(now))
-                    d.notifier.send(f"🚨 긴급 토론 #{did} ({t}): {action}\n뉴스: {c.headline}\n방어 실행: {done}")
-                else:
-                    d.executor.stage(sells + buys, cfg.mode, cfg.rebuy_auto, next_open_after(now))
-                    d.notifier.send(f"🚨 긴급 토론 #{did} ({t}): {action}\n뉴스: {c.headline}\n다음 장 시작 때 실행합니다.")
+            if not any(o.valid for o in result.rounds[-1]):
+                continue  # nobody answered: uses no slot, retried on the next poll
+            action = result.resolved.action.value if result.resolved else None
+            self._set(f"emergency_done:{cand.cluster_id}:{t}", True)
+            self._set(f"last_emergency:{t}", now.isoformat())
+            urgency.mark_debated(d, cand.id, did, action, now)
+            debates.append(did)
+            cfg = d.runtime()  # fresh: a /stop or pause during the debate applies to its orders
+            out = apply_risk(intents, pf, mkt, cfg.budget_usd, cfg.risk, cfg.mode,
+                             circuit_breaker_tripped(pf, cfg.risk), cfg.active_rules())
+            sells = [i for i in out.accepted if i.side == "sell"]
+            buys = [i for i in out.accepted if i.side == "buy"]
+            head = (f"🚨 긴급 토론 #{did} ({t}): {action or '결정 없음'}\n뉴스: {cand.headline}\n"
+                    f"오늘 긴급 토론 {urgency.slots_used(d, now)}/{cfg.emergency_daily_max} · 우선도 {cand.priority:.1f}")
+            if is_market_open(now) and sells:
+                res = d.executor.execute_now(sells, now)
+                done = ", ".join(f"{r.ticker} {r.fill_qty}주 {r.status}" for r in res)
+                d.executor.stage(buys, cfg.mode, cfg.rebuy_auto, next_open_after(now))
+                d.notifier.send(f"{head}\n방어 실행: {done}")
+            else:
+                d.executor.stage(sells + buys, cfg.mode, cfg.rebuy_auto, next_open_after(now))
+                d.notifier.send(f"{head}\n다음 장 시작 때 실행합니다.")
         return debates
