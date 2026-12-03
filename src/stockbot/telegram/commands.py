@@ -29,6 +29,7 @@ HELP = """명령어
 /costlimit daily|monthly|call|total 금액 (PIN)  /paidseat 좌석 on|off (PIN)  /freeverify gemini|groq 근거|off (PIN)
 /redebate 지난 장 토론이 모두 비었을 때 다음 장 전에 다시 토론 (PIN)  /cards [토론번호] 카드 기록 보기
 /perf 수익률 요약·그래프  /perf 1m|3m|6m|12m|전체  /perf 2026-12-01~2027-03-31 (직접 지정)
+/urgent 긴급 토론 후보·하루 3칸·사후 채점 (진짜 긴급했는지)
 /card 카드 봇 (기존 봇과 비교)  /cardpos 카드 봇 보유  /carddebates [번호] 카드 토론  /cardgraph 번호 그래프
 /explain 번호 카드 토론 자연어 설명  /cardreset 카드 봇을 기존 봇 지금 상태에서 다시 시작 (PIN)
 /ask 질문 (또는 그냥 질문을 보내세요)
@@ -64,6 +65,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("redebate", "빈 토론 다시 하기 (PIN)"),
     ("cards", "토론 카드 기록 보기"),
     ("perf", "수익률·그래프 (1m 3m 6m 12m 전체 날짜~날짜)"),
+    ("urgent", "긴급 토론 후보·채점"),
     ("card", "카드 봇 요약 (기존 봇과 비교)"),
     ("cardpos", "카드 봇 보유 종목"),
     ("carddebates", "카드 토론 목록·보기"),
@@ -565,6 +567,10 @@ class CommandService:
                          buttons=[(f"#{r.id} {r.ticker}", f"cards:{r.id}") for r in rows])
         if cmd in CARD_COMMANDS:  # C53 card bot
             return self._card(chat_id, cmd, arg.lstrip("#"), now)
+        if cmd == "/urgent":  # C54: emergency triage (slots, candidates, verdicts, tag weights)
+            from stockbot.pipeline.urgency import summary_text
+
+            return Reply(summary_text(self.d, now))
         if cmd == "/perf":  # C48: /perf [1m|3m|6m|12m|전체|날짜~날짜] with a chart image
             from stockbot.report.perf import perf_reply
 

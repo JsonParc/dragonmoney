@@ -129,3 +129,14 @@ export type NewsMemo = {
   id: number; headline: string; tickers: string[]; tags: string[]; severity: number;
   verification: "confirmed" | "unconfirmed" | "contradicted"; sources: number; first_seen: string; last_seen: string;
 };
+/** C54: one news story x one holding that could open an emergency debate, graded afterwards. */
+export type UrgencyRow = {
+  id: number; ticker: string; headline: string; tags: string[]; severity: number; named: boolean;
+  priority: number; eligible: boolean; debate_id: number | null; action: string | null; news_at: string;
+  session: string | null; move: number | null; typical: number | null; urgent: boolean | null; effect: number | null;
+};
+export type Urgency = {
+  day: string; used: number; max: number; threshold: number; today: UrgencyRow[]; recent: UrgencyRow[];
+  stats: { debated: number; hits: number; false_alarms: number; missed: number; quiet: number };
+  weights: Record<string, number>; tag_names: Record<string, string>;
+};

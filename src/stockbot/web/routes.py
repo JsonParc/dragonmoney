@@ -109,6 +109,12 @@ def build_router(deps, settings, auth: Auth, now_fn: Callable[[], datetime]) -> 
         from stockbot.data.news_memory import recent_memos
         return recent_memos(deps, max(1, min(limit, 200)))
 
+    @r.get("/news/urgency", dependencies=[need])
+    def news_urgency():
+        """C54: emergency triage - today's slots and candidates, recent verdicts, 30-day counts, tag weights."""
+        from stockbot.pipeline.urgency import TAG_KO, summary
+        return {**summary(deps, now_fn()), "tag_names": TAG_KO}
+
     def _card():
         from stockbot.cardbot_view import OFF
 
