@@ -166,6 +166,17 @@ class BackupService:
         m = self.maintenance(now)
         res = self.run(now, "주간")
         extra = []
+        card = getattr(self.d, "card", None)
+        if card is not None:  # C53: the card bot's own DB, its own file name (outside the main retention)
+            path = None
+            try:
+                path = make_snapshot(card.session_factory, self.work_dir, now, prefix="cardbot")
+                self._send(path, f"🗄 카드 봇 DB 백업 {path.name} · {_mb(path.stat().st_size)}")
+            except Exception as e:  # noqa: BLE001 - never blocks the main backup
+                extra.append(f"카드 봇 백업 실패: {redact(str(e) or type(e).__name__)}")
+            finally:
+                if path is not None and path.exists():
+                    path.unlink()
         if m["news_archived"]:
             extra.append(f"오래된 뉴스 {m['news_archived']}건 보관 후 정리")
         line = (f"🗄 백업 완료 ({'구글 드라이브' if res.where == 'drive' else '텔레그램'}, {_mb(res.size)})"

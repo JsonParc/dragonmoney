@@ -102,12 +102,20 @@ def start_scheduler(deps, cycle, watcher):
                     deps.notifier.send(redact(f"⚠️ 작업 '{name}'이 {streak}번 연속 실패했습니다: {e}"))
         return run
 
+    def at_open(d, final=False):
+        try:
+            return cycle.at_open(d, datetime.now(timezone.utc), final)
+        finally:  # C53: then the card bot's paper fills (never raises, never delays the main bot's orders)
+            if getattr(deps, "card", None) is not None:
+                from stockbot.cardbot import card_open
+                card_open(deps.card, d, datetime.now(timezone.utc), final)
+
     handlers = {
         "post_close": lambda d: cycle.post_close(d, datetime.now(timezone.utc)),
         "report": lambda d: send_daily_report(deps, d, datetime.now(timezone.utc)),
         "pre_open": lambda d: cycle.pre_open(d, datetime.now(timezone.utc)),
-        "open": lambda d, final=False: cycle.at_open(d, datetime.now(timezone.utc), final),
-        "open_retry": lambda d, final=False: cycle.at_open(d, datetime.now(timezone.utc), final),
+        "open": at_open,
+        "open_retry": at_open,
     }
 
     def plan_today():
@@ -129,6 +137,10 @@ def start_scheduler(deps, cycle, watcher):
                       misfire_grace_time=6 * 3600, coalesce=True)
         sched.add_job(guarded("maintenance", lambda: deps.backup.maintenance(datetime.now(timezone.utc))), "cron",
                       hour=0, minute=20, id="maintenance", replace_existing=True, misfire_grace_time=3600)
+    if getattr(deps, "card", None) is not None:  # C53: card bot post-close after the main one (free quota guarded)
+        from stockbot.cardbot import card_tick
+        sched.add_job(guarded("card_tick", lambda: card_tick(deps, deps.card, datetime.now(timezone.utc))),
+                      "interval", minutes=5, id="card_tick", replace_existing=True, max_instances=1, coalesce=True)
     minutes = deps.runtime().news_poll_minutes
     sched.add_job(guarded("news_poll", lambda: watcher.poll(datetime.now(timezone.utc))), "interval",
                   minutes=minutes, id="news_poll", replace_existing=True, max_instances=1, coalesce=True)

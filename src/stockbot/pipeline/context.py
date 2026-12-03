@@ -160,7 +160,7 @@ def political_reactions(deps, bars, as_of: date, days: int = 90, limit: int = 8)
     if len(bars) < 2:
         return []
     start = datetime.combine(as_of - timedelta(days=days), datetime.min.time())
-    with deps.session_factory() as s:
+    with (getattr(deps, "news_sf", None) or deps.session_factory)() as s:  # C53: the card bot reads main's memos
         memos = s.execute(select(NewsMemoRow).where(NewsMemoRow.first_seen >= start)
                           .order_by(NewsMemoRow.first_seen.desc())).scalars().all()
     dates = [d.date() for d in bars.index]

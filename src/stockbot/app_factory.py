@@ -86,7 +86,22 @@ def build_deps(settings: Settings, runtime_cfg: RuntimeConfig | None = None, ses
     deps.live_gate = gate
     deps.mock_broker = build_mock_broker(settings, session_factory, notifier)  # C50: shown, never ordered on
     deps.backup = build_backup(deps, settings)
+    deps.card = _card_bot(deps)
     return deps
+
+
+def _card_bot(deps: Deps):
+    """C53: the card bot on data/card_bot.db; a failure only turns it off (the main bot never depends on it)."""
+    import logging
+
+    from stockbot.cardbot import build_card_bot
+    from stockbot.secrets_filter import redact
+
+    try:
+        return build_card_bot(deps)
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger(__name__).error(redact(f"card bot not started: {type(e).__name__}: {e}"))
+        return None
 
 
 def build_live_broker(settings: Settings, session_factory, notifier):

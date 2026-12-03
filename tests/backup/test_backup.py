@@ -92,6 +92,24 @@ def test_backup_uploads_to_drive_and_keeps_last_n(deps, tmp_path):
     assert not list(tmp_path.glob("*.gz"))  # local temp files cleaned up
 
 
+def test_weekly_also_backs_up_the_card_bot_without_touching_main_retention(deps, tmp_path):
+    from stockbot.cardbot import build_card_bot, ensure_started
+    from stockbot.db import init_db, make_engine, make_session_factory
+
+    e = make_engine("sqlite://")
+    init_db(e)
+    deps.card = build_card_bot(deps, session_factory=make_session_factory(e), now_fn=lambda: NOW)
+    ensure_started(deps.card, NOW)
+    drive = FakeDrive()
+    svc = BackupService(deps, drive=drive, work_dir=tmp_path, keep=1)
+    for k in range(2):
+        svc.weekly(NOW + timedelta(days=7 * k))
+    names = [f["name"] for f in drive.files]
+    assert len([n for n in names if n.startswith("snapshot-")]) == 1
+    card = [n for n in names if n.startswith("cardbot-")]
+    assert len(card) == 2 and all("snapshot" not in n for n in card)
+
+
 def test_backup_falls_back_to_telegram_document(deps, tmp_path):
     docs = FakeDocs()
     res = BackupService(deps, drive=None, docs=docs, work_dir=tmp_path).run(NOW)
