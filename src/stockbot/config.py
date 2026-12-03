@@ -187,7 +187,7 @@ class RuntimeConfig(BaseModel):
     rebuy_auto: bool = True
     news_poll_minutes: int = 10
     severity_threshold: int = 4
-    emergency_daily_max: int = 3  # C54: emergency debates per KST day, all holdings together, best priority first
+    emergency_daily_max: int = 3  # C54: emergency debates per US session, all holdings together, best priority first
     report_time_kst: str = "17:30"
     rules_paper: TradingRules = Field(default_factory=TradingRules)
     rules_real: TradingRules = Field(default_factory=TradingRules)

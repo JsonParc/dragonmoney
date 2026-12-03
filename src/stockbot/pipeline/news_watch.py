@@ -77,7 +77,7 @@ class NewsWatcher:
         mkt = PriceMarket(d.prices, as_of)
         debates: list[int] = []
         # C54: every confirmed story x related holding is a candidate (unconfirmed news still waits quietly);
-        # at most emergency_daily_max debates a KST day, highest learned priority first
+        # at most emergency_daily_max debates per US session, highest learned priority first
         live = urgency.record_candidates(d, clusters, held, now)
         for cand in urgency.ranked(d, live, cfg.severity_threshold):
             if urgency.slots_used(d, now) >= cfg.emergency_daily_max:
@@ -109,7 +109,7 @@ class NewsWatcher:
             sells = [i for i in out.accepted if i.side == "sell"]
             buys = [i for i in out.accepted if i.side == "buy"]
             head = (f"🚨 긴급 토론 #{did} ({t}): {action or '결정 없음'}\n뉴스: {cand.headline}\n"
-                    f"오늘 긴급 토론 {urgency.slots_used(d, now)}/{cfg.emergency_daily_max} · 우선도 {cand.priority:.1f}")
+                    f"이번 장 긴급 토론 {urgency.slots_used(d, now)}/{cfg.emergency_daily_max} · 우선도 {cand.priority:.1f}")
             if is_market_open(now) and sells:
                 res = d.executor.execute_now(sells, now)
                 done = ", ".join(f"{r.ticker} {r.fill_qty}주 {r.status}" for r in res)

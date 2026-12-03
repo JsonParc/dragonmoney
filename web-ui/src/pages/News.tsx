@@ -2,7 +2,7 @@ import { Link } from "react-router-dom";
 import { api, type Cluster, type NewsMemo, type Urgency } from "../api";
 import { Badge, pct, useLoad } from "../components";
 
-/** C54: at most N emergency debates a day, best priority first; every candidate graded against the real move. */
+/** C54: at most N emergency debates per US session, best priority first; every candidate graded against the real move. */
 function Triage() {
   const { data } = useLoad(() => api.get<Urgency>("/news/urgency"));
   if (!data) return null;
@@ -12,9 +12,9 @@ function Triage() {
   return (
     <>
       <h2>긴급 후보 채점</h2>
-      <p className="muted">하루 {data.max}번까지 우선도 높은 순으로 긴급 토론해요 (기준 {data.threshold}). 다음 장에서 평소 하루 움직임의 2배 넘게 움직였으면 "진짜 긴급"으로 채점하고, 뉴스 종류별 가중치를 조정해요.</p>
+      <p className="muted">미국 장 하나에 {data.max}번까지 우선도 높은 순으로 긴급 토론해요 (기준 {data.threshold}). 다음 장에서 평소 하루 움직임의 2배 넘게 움직였으면 "진짜 긴급"으로 채점하고, 뉴스 종류별 가중치를 조정해요.</p>
       <div className="panel rows">
-        <div className="row"><span>오늘 사용</span><span className="num">{data.used}/{data.max}</span></div>
+        <div className="row"><span>이번 장({data.session}) 사용</span><span className="num">{data.used}/{data.max}</span></div>
         {data.today.map((r) => (
           <div className="row" key={r.id}>
             <div><strong>{r.ticker}</strong> <span className="sub">{r.headline.slice(0, 70)}</span></div>

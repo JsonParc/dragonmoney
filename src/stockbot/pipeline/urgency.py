@@ -1,4 +1,4 @@
-"""C54 emergency triage: rank news x holding candidates, at most N emergency debates a KST day, and grade every
+"""C54 emergency triage: rank news x holding candidates, at most N emergency debates per US session, and grade every
 candidate afterwards against the stock's real move so the per-tag weights tune the next ranking.
 
 "Really urgent" = in the first session that closes after the news, |daily return| >= URGENT_RATIO x the usual
@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import select
 
 from stockbot.data.universe import sector_of
-from stockbot.market_calendar import KST, NY, is_trading_day, next_trading_day, trading_days_between, trading_session
+from stockbot.market_calendar import NY, is_trading_day, next_trading_day, trading_days_between, trading_session
 from stockbot.models import EmergencyCandidateRow
 from stockbot.sentiment.impact import TAG_SECTOR_IMPACT
 from stockbot.settings_store import get_kv, set_kv
@@ -45,8 +45,6 @@ def _naive(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
 
 
-def _kst_day(now: datetime) -> str:
-    return now.astimezone(KST).date().isoformat()
 
 
 def tag_weights(s) -> dict[str, float]:
@@ -115,16 +113,22 @@ def ranked(deps, ids: list[int], threshold: float) -> list[EmergencyCandidateRow
     return sorted(rows, key=lambda r: (-r.priority, r.news_at, r.id))
 
 
+def slot_session(now: datetime) -> date:
+    """The US session a debate at `now` counts against: the first session whose close comes after it (overnight
+    and weekend news count against the coming session; one session spans KST midnight)."""
+    return reaction_session(now)
+
+
 def slots_used(deps, now: datetime) -> int:
     with deps.session_factory() as s:
         return len(s.execute(select(EmergencyCandidateRow.id).where(
-            EmergencyCandidateRow.kst_day == _kst_day(now))).all())
+            EmergencyCandidateRow.slot_session == slot_session(now))).all())
 
 
 def mark_debated(deps, row_id: int, debate_id: int, action: str | None, now: datetime) -> None:
     with deps.session_factory() as s:
         r = s.get(EmergencyCandidateRow, row_id)
-        r.debate_id, r.action, r.debated_at, r.kst_day = debate_id, action, _naive(now), _kst_day(now)
+        r.debate_id, r.action, r.debated_at, r.slot_session = debate_id, action, _naive(now), slot_session(now)
         s.commit()
 
 
@@ -203,12 +207,12 @@ def _row(r: EmergencyCandidateRow) -> dict:
 
 def summary(deps, now: datetime) -> dict:
     cfg = deps.runtime()
-    day = _kst_day(now)
+    sess = slot_session(now)
     since = _naive(now - timedelta(hours=24))
     month = (now - timedelta(days=30)).astimezone(NY).date()
     with deps.session_factory() as s:
         today = s.execute(select(EmergencyCandidateRow).where(
-            (EmergencyCandidateRow.news_at >= since) | (EmergencyCandidateRow.kst_day == day))).scalars().all()
+            (EmergencyCandidateRow.news_at >= since) | (EmergencyCandidateRow.slot_session == sess))).scalars().all()
         recent = s.execute(select(EmergencyCandidateRow).where(EmergencyCandidateRow.graded.is_(True))
                            .order_by(EmergencyCandidateRow.session.desc(), EmergencyCandidateRow.id.desc())
                            .limit(10)).scalars().all()
@@ -216,7 +220,7 @@ def summary(deps, now: datetime) -> dict:
             EmergencyCandidateRow.graded.is_(True), EmergencyCandidateRow.session >= month,
             EmergencyCandidateRow.urgent.is_not(None))).scalars().all()
         weights = tag_weights(s)
-        used = sum(1 for r in today if r.kst_day == day)
+        used = sum(1 for r in today if r.slot_session == sess)
         stats = {
             "debated": sum(1 for r in window if r.debate_id is not None),
             "hits": sum(1 for r in window if r.debate_id is not None and r.urgent),
@@ -225,7 +229,7 @@ def summary(deps, now: datetime) -> dict:
             "quiet": sum(1 for r in window if r.debate_id is None and not r.urgent),
         }
         return {
-            "day": day, "used": used, "max": cfg.emergency_daily_max, "threshold": cfg.severity_threshold,
+            "session": sess.isoformat(), "used": used, "max": cfg.emergency_daily_max, "threshold": cfg.severity_threshold,
             "today": [_row(r) for r in sorted(today, key=lambda r: -r.priority)[:8]],
             "recent": [_row(r) for r in recent], "stats": stats,
             "weights": {k: v for k, v in sorted(weights.items()) if abs(v - 1.0) > 1e-9},
@@ -238,15 +242,15 @@ def _pct(v: float | None) -> str:
 
 def summary_text(deps, now: datetime) -> str:
     u = summary(deps, now)
-    lines = [f"🚨 긴급 토론 후보 (오늘 {u['used']}/{u['max']} 사용 · 기준 우선도 {u['threshold']})"]
+    lines = [f"🚨 긴급 토론 후보 (이번 장({u['session']}) {u['used']}/{u['max']} 사용 · 기준 우선도 {u['threshold']})"]
     if u["today"]:
-        lines.append("오늘 후보 (우선도 순):")
+        lines.append("최근 24시간 후보 (우선도 순):")
         for r in u["today"]:
             state = (f"토론 #{r['debate_id']}" if r["debate_id"] else "기준 미달" if not r["eligible"]
-                     else "대기 (오늘 칸 없음·2시간 간격)")
+                     else "대기 (이번 장 칸 없음·2시간 간격)")
             lines.append(f" {r['ticker']} {r['priority']:.1f} {state} — {r['headline'][:60]}")
     else:
-        lines.append("오늘 후보 없음")
+        lines.append("최근 24시간 후보 없음")
     if u["recent"]:
         lines.append("최근 채점 (뉴스 뒤 첫 장 움직임 / 평소 하루):")
         for r in u["recent"]:

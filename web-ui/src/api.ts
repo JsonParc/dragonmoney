@@ -136,7 +136,7 @@ export type UrgencyRow = {
   session: string | null; move: number | null; typical: number | null; urgent: boolean | null; effect: number | null;
 };
 export type Urgency = {
-  day: string; used: number; max: number; threshold: number; today: UrgencyRow[]; recent: UrgencyRow[];
+  session: string; used: number; max: number; threshold: number; today: UrgencyRow[]; recent: UrgencyRow[];
   stats: { debated: number; hits: number; false_alarms: number; missed: number; quiet: number };
   weights: Record<string, number>; tag_names: Record<string, string>;
 };

@@ -98,13 +98,13 @@ def _war(d):
                             news("War breaks out as oil prices surge 12 percent", "marketwatch.com", clock=d.clock))
 
 
-def test_daily_cap_three_then_fresh_slots_next_kst_day():
+def test_cap_three_per_us_session_then_fresh_slots():
     d = _deps_holding(TECH)
     _war(d)  # one sector-wide story touching all four tech holdings
     w = NewsWatcher(d)
     assert len(w.poll(MARKET_OPEN_NOW)) == 3
     assert w.poll(MARKET_OPEN_NOW + timedelta(minutes=10)) == []
-    assert any("오늘 긴급 토론 1/3" in m.text for m in d.notifier.messages)
+    assert any("이번 장 긴급 토론 1/3" in m.text for m in d.notifier.messages)
     next_day = MARKET_OPEN_NOW + timedelta(days=1)
     d.clock.now = next_day
     assert len(w.poll(next_day)) == 1  # the fourth holding gets today's first slot
@@ -127,7 +127,7 @@ def test_debate_without_valid_answer_uses_no_slot():
     _war(d)
     assert NewsWatcher(d).poll(MARKET_OPEN_NOW) == []
     with d.session_factory() as s:
-        assert s.query(EmergencyCandidateRow).filter(EmergencyCandidateRow.kst_day.is_not(None)).count() == 0
+        assert s.query(EmergencyCandidateRow).filter(EmergencyCandidateRow.slot_session.is_not(None)).count() == 0
 
 
 def test_post_close_grading_failure_never_breaks_the_cycle(monkeypatch):

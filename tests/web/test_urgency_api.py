@@ -18,7 +18,7 @@ def test_urgency_api_needs_login_and_returns_summary():
     assert c.get("/api/news/urgency").status_code == 401
     assert c.post("/api/login", json={"password": "pw"}).status_code == 200
     u = c.get("/api/news/urgency").json()
-    assert u["used"] == 1 and u["max"] == 3
+    assert u["session"] == "2024-06-04" and u["used"] == 1 and u["max"] == 3
     assert u["recent"][0]["urgent"] is True and u["recent"][0]["effect"] > 0
     assert u["stats"]["hits"] == 1 and u["weights"] == {"geopolitical": 1.05}
     assert u["tag_names"]["geopolitical"] == "전쟁·지정학"

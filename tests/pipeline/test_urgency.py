@@ -97,12 +97,17 @@ def test_ranked_orders_by_priority_and_skips_debated_and_ineligible():
     assert [r.cluster_id for r in U.ranked(d, ids, 4)] == [1]
 
 
-def test_slots_used_counts_kst_day():
+def test_slots_are_per_us_session_not_kst_day():
     d = make_deps(frames={})
     ids = U.record_candidates(d, [cluster(1), cluster(2)], ["NVDA"], MARKET_OPEN_NOW)
-    U.mark_debated(d, ids[0], 1, "HOLD", MARKET_OPEN_NOW)
-    assert U.slots_used(d, MARKET_OPEN_NOW) == 1
-    assert U.slots_used(d, MARKET_OPEN_NOW + timedelta(days=1)) == 0
+    U.mark_debated(d, ids[0], 1, "HOLD", MARKET_OPEN_NOW)          # 23:30 KST, session 2024-06-04
+    assert U.slot_session(MARKET_OPEN_NOW) == SESS
+    after_midnight = MARKET_OPEN_NOW + timedelta(hours=4)            # 03:30 KST next day, same US session
+    assert U.slots_used(d, after_midnight) == 1
+    after_close = MARKET_OPEN_NOW + timedelta(hours=6)               # 05:30 KST, after the close: next session
+    assert U.slot_session(after_close) == date(2024, 6, 5) and U.slots_used(d, after_close) == 0
+    with d.session_factory() as s:
+        assert s.get(EmergencyCandidateRow, ids[0]).slot_session == SESS
 
 
 def test_reaction_session():
@@ -191,4 +196,4 @@ def test_summary_text_shows_slots_and_verdict():
     put_bars(d, "NVDA", SESS, -0.05)
     U.grade_candidates(d, SESS)
     text = U.summary_text(d, MARKET_OPEN_NOW)
-    assert "오늘 1/3" in text and "긴급" in text and "전쟁" in text
+    assert "이번 장(2024-06-04) 1/3" in text and "긴급" in text and "전쟁" in text
