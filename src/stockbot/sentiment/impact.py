@@ -28,12 +28,22 @@ EVENT_TAGS: dict[str, list[str]] = {
               r"\bshort seller report\b"],
     "regulatory_rejection": [r"\bfda (rejects|denies|declines)\b", r"\bcomplete response letter\b",
                              r"\b(rejects|denies|denied|rejected) approval\b", r"\bblocks? (the )?(deal|merger)\b"],
+    # C52: politics (no sector-impact row: which way it hits a sector is left to the political seats)
+    "election": [r"\belections?\b", r"\bmidterms?\b", r"\bpolls? (show|tighten|lead)", r"\bballot\b",
+                 r"\bcampaign\b"],
+    "fiscal": [r"\b(government )?shutdown\b", r"\bdebt ceiling\b", r"\bbudget (bill|deal|talks)\b",
+               r"\bstimulus\b", r"\btax (cut|hike|increase|bill)s?\b", r"\bspending bill\b"],
+    "legislation": [r"\b(senate|house|congress) (passes|votes|approves|rejects)\b", r"\bexecutive order\b",
+                    r"\bsigns? (a |the )?(bill|law)\b", r"\bpasses (a |the )?bill\b"],
 }
 
 TAG_BASE_SEVERITY = {"geopolitical": 3, "oil_shock": 2, "rate_hike": 2, "rate_cut": 2, "inflation": 1,
                      "pandemic": 3, "bank_crisis": 3, "tariff": 2, "regulation": 1, "supply_chain": 1,
                      "earnings_miss": 2, "earnings_beat": 1, "lawsuit": 1, "bankruptcy": 5, "fraud": 4,
-                     "regulatory_rejection": 3}
+                     "regulatory_rejection": 3, "election": 1, "fiscal": 2, "legislation": 1}
+
+# C52: what the political seats look at (news-team: these clusters; chart-team: memos of these events)
+POLITICAL_TAGS = {"geopolitical", "tariff", "regulation", "election", "fiscal", "legislation"}
 
 _ALL_SECTORS = ["Information Technology", "Communication Services", "Consumer Discretionary", "Consumer Staples",
                 "Energy", "Financials", "Health Care", "Industrials", "Materials", "Real Estate", "Utilities"]

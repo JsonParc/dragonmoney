@@ -132,7 +132,57 @@ def build_context(deps, ticker: str, as_of: date, kind: str, holding: PositionVi
                          scoreboard_text=deps.scoreboard.summary_text(), product_note=note,
                          fundamentals_digest=_fundamentals(deps, ticker, etf),
                          regression=_regression(deps, bars, as_of),
-                         regime=_regime(deps, bars, as_of, clusters))
+                         regime=_regime(deps, bars, as_of, clusters),
+                         political_digest=political_digest(deps, at),
+                         political_reactions=political_reactions(deps, bars, as_of))
+
+
+def political_digest(deps, at: datetime, hours: int = 72, limit: int = 8) -> list[str]:
+    """C52 news_political: political/policy clusters of the last 72 h, any ticker (not denied)."""
+    from stockbot.sentiment.impact import POLITICAL_TAGS
+
+    out = [f"{digest_line(c)} [{', '.join(sorted(set(c.tags) & POLITICAL_TAGS))}]"
+           for c in deps.verifier.recent(at, hours)
+           if POLITICAL_TAGS & set(c.tags) and c.verification != "contradicted"]
+    return out[:limit]
+
+
+def political_reactions(deps, bars, as_of: date, days: int = 90, limit: int = 8) -> list[str]:
+    """C52 chart_political: each memoed political event of the last 90 days (date, kinds, severity - no text) and
+    this stock's close-to-close return 1 and 5 trading days after the event day ("아직" when not yet known)."""
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import select
+
+    from stockbot.models import NewsMemoRow
+    from stockbot.sentiment.impact import POLITICAL_TAGS
+
+    if len(bars) < 2:
+        return []
+    start = datetime.combine(as_of - timedelta(days=days), datetime.min.time())
+    with deps.session_factory() as s:
+        memos = s.execute(select(NewsMemoRow).where(NewsMemoRow.first_seen >= start)
+                          .order_by(NewsMemoRow.first_seen.desc())).scalars().all()
+    dates = [d.date() for d in bars.index]
+    closes = list(bars["close"])
+    out = []
+    for m in memos:
+        kinds = sorted(set(m.tags or []) & POLITICAL_TAGS)
+        # the US trading date (the bars are US sessions): news after the close reacts from the next session
+        day = m.first_seen.replace(tzinfo=timezone.utc).astimezone(ZoneInfo("America/New_York")).date()
+        if not kinds or day > as_of:
+            continue
+        base = max((i for i, d in enumerate(dates) if d <= day), default=None)
+        if base is None:
+            continue
+
+        def ret(n: int) -> str:
+            j = base + n
+            return f"{closes[j] / closes[base] - 1:+.1%}" if j < len(closes) and dates[j] <= as_of else "아직"
+        out.append(f"{day.isoformat()} {', '.join(kinds)} (심각도 {m.severity}) → 1일 {ret(1)}, 5일 {ret(5)}")
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _regression(deps, bars, as_of):

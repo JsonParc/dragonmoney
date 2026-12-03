@@ -76,7 +76,7 @@ def test_save_result(session_factory):
         did = save_result(s, res)
         s.commit()
         assert s.get(DebateRow, did).direction == "buy_side"
-        assert s.query(OpinionRow).filter_by(debate_id=did).count() == 8
+        assert s.query(OpinionRow).filter_by(debate_id=did).count() == len(SEAT_IDS) == 10
 
 
 def test_leveraged_product_warning_in_prompt():
@@ -88,7 +88,7 @@ def test_teams_are_balanced_with_fundamental_and_indicator_seats():
     from stockbot.debate.seats import DEFAULT_SEATS
     ids = {s.seat_id for s in DEFAULT_SEATS}
     assert {"news_fundamental", "chart_indicator"} <= ids
-    assert sum(s.team == "chart" for s in DEFAULT_SEATS) == sum(s.team == "news" for s in DEFAULT_SEATS) == 4
+    assert sum(s.team == "chart" for s in DEFAULT_SEATS) == sum(s.team == "news" for s in DEFAULT_SEATS) == 5
 
 
 def test_fundamentals_only_shown_to_fundamental_seat():

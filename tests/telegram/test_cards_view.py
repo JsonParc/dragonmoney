@@ -29,7 +29,7 @@ def test_cards_text_lists_every_seat_with_meanings_and_the_most_used():
     assert text.startswith("🃏 카드 기록")
     assert "UPTREND(상승 추세)" in text and "위험 VALUATION_RICH(밸류에이션 부담)" in text
     assert "NOT_A_CARD" not in text                                  # unknown cards were dropped on the way in
-    assert "가장 많이 쓴 근거: UPTREND(상승 추세) 8회" in text
+    assert f"가장 많이 쓴 근거: UPTREND(상승 추세) {len(SEAT_IDS)}회" in text
     assert all(seat in text for seat in SEAT_IDS)
 
 

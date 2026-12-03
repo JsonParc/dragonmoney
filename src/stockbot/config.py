@@ -104,7 +104,7 @@ class RiskConfig(BaseModel):
 
 
 class DebateConfig(BaseModel):
-    seats_per_team: int = 4
+    seats_per_team: int = 5  # C52: + one political analyst per team
     max_rebuttal_rounds: int = 2
     min_valid_seats: int = 5  # quorum: fewer valid answers (or a team missing) => no decision
     candidates_per_day: int = 5

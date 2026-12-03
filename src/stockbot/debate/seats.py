@@ -45,4 +45,13 @@ DEFAULT_SEATS: list[Seat] = [
          "너는 재무제표 지표(PER·PSR·PBR, 매출·EPS 성장률, 마진, ROE, 부채비율, 배당)로 기업의 체력과 가격 수준을 판단한다. "
          "성장 대비 비싼지 싼지, 악재를 버틸 재무 여력이 있는지를 따진다. 재무 데이터가 없으면(ETF 등) 그 사실을 밝히고 "
          "업종 특성으로 판단한다.", False),
+    # C52: one political analyst per team. The chart-team one never reads news text: only the dates and kinds of
+    # past political events and how this stock moved after them (team inputs stay separate).
+    Seat("chart_political", Team.CHART, "정치 사건 반응 차트쟁이",
+         "너는 관세·제재·선거·재정·입법 같은 정치 사건이 난 날짜 뒤에 이 종목 가격이 실제로 어떻게 움직였는지만 본다. "
+         "사건 뒤 1·5거래일 수익률 기록과 지금 차트를 비교해 이번에도 같은 반응이 나올지 판단한다. 뉴스 내용은 보지 않는다. "
+         "기록이 없거나 적으면 그렇다고 밝히고 일반적인 패턴으로 추정한다.", False),
+    Seat("news_political", Team.NEWS, "정치·정책 분석가",
+         "너는 관세·무역 갈등, 제재·지정학, 선거, 정부 지출·셧다운·부채한도, 법안·행정명령, 규제 같은 정치·정책 뉴스가 "
+         "이 종목과 업종에 주는 영향을 판단한다. 정책이 실제로 시행될 가능성과 시기, 이미 가격에 반영됐는지를 따진다.", False),
 ]

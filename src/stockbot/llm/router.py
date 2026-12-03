@@ -22,8 +22,8 @@ from stockbot.secrets_filter import redact
 T = TypeVar("T", bound=BaseModel)
 log = logging.getLogger(__name__)
 
-SEAT_IDS = ["chart_trend", "chart_volume", "chart_candle", "chart_indicator", "news_news", "news_case", "news_macro",
-            "news_fundamental", "referee", "reporter"]
+SEAT_IDS = ["chart_trend", "chart_volume", "chart_candle", "chart_indicator", "chart_political", "news_news",
+            "news_case", "news_macro", "news_fundamental", "news_political", "referee", "reporter"]
 
 # Free-first chains per seat; providers within a team are mixed (spec §7.5). Paid providers (PAID_TAIL) are built
 # into every chain when their keys exist but used only for seats the user selected (CostConfig.paid_seats), and
@@ -39,6 +39,9 @@ DEFAULT_CHAINS: dict[str, list[str]] = {
     "news_fundamental": ["gemini", "groq", "gemini_lite"],
     "news_case": ["gemini", "groq_alt", "groq"],
     "news_macro": ["groq_alt", "gemini_lite", "groq"],
+    # C52: political seats; no Gemini Flash (20 free requests a day, already short)
+    "chart_political": ["gemini_lite", "groq_alt", "groq"],
+    "news_political": ["groq_alt", "gemini_lite", "groq"],
     "referee": ["gemini", "groq", "gemini_lite"],
     "reporter": ["gemini", "groq", "gemini_lite"],
 }

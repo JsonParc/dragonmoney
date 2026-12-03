@@ -98,11 +98,18 @@ def seat_prompt(seat: Seat, ctx: "DebateContext", round: int, prior: list[Opinio
         lines.append("[지표] " + ", ".join(f"{k}={v:.2f}" for k, v in ctx.indicator_summary.items()))
         if seat.uses_image and ctx.chart_png:
             lines.append("(첨부된 6개월 차트 이미지도 참고)")
+        if seat.seat_id == "chart_political":  # C52: dates and kinds only, never the news text
+            lines.append("[정치 사건 뒤 이 종목 가격 반응: 날짜 종류(심각도) → 1·5거래일 수익률]")
+            lines += [f"- {x}" for x in ctx.political_reactions] or [
+                "- 정치 사건 기록 없음 (기록이 쌓이는 중: 일반적인 패턴으로 추정하되 그렇다고 밝힐 것)"]
     else:
         lines.append("\n[뉴스 (교차검증 상태 포함)]")
         lines += [f"- {n}" for n in ctx.news_digest] or ["- 관련 뉴스 없음"]
         lines.append("[거시]")
         lines += [f"- {m}" for m in ctx.macro_digest] or ["- 데이터 없음"]
+        if seat.seat_id == "news_political":  # C52
+            lines.append("[정치·정책 뉴스 72시간 (종목과 직접 관련 없어도 포함, 교차검증 상태 포함)]")
+            lines += [f"- {x}" for x in ctx.political_digest] or ["- 최근 72시간 정치·정책 뉴스 없음"]
         if seat.seat_id == "news_fundamental":
             lines.append("[재무제표 지표]")
             lines += [f"- {x}" for x in ctx.fundamentals_digest] or ["- 재무 데이터 없음"]

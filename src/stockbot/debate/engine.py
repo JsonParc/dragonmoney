@@ -47,6 +47,8 @@ class DebateContext(BaseModel):
     anonymize: bool = False
     product_note: str | None = None
     fundamentals_digest: list[str] = []
+    political_digest: list[str] = []     # C52 news_political: political/policy news of the last 72 h
+    political_reactions: list[str] = []  # C52 chart_political: past political events (date, kind) -> returns
     regime: dict[str, str] = {}  # multi-axis market-regime tags known at decision time (recorded, not acted on)
     regression: dict = {}  # descriptive evidence; no extra voter or direct order signal
 

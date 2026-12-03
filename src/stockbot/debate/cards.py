@@ -47,6 +47,17 @@ NEWS_CARDS: dict[str, str] = {
     "SIMILAR_CASE_RECOVERY": "과거 유사 사례에서 회복",
 }
 
+POLITICAL_CARDS: dict[str, str] = {  # C52: the political seats (REGULATORY_RISK, GEOPOLITICAL_SHOCK stay in news)
+    "TARIFF_HIKE": "관세 인상·무역 제재 강화",
+    "TARIFF_RELIEF": "관세 인하·무역 합의",
+    "SANCTIONS": "제재",
+    "ELECTION_RISK": "선거 불확실성",
+    "POLICY_SUPPORT": "정부 지원·보조금·우호 정책",
+    "FISCAL_RISK": "셧다운·부채한도·재정 불안",
+    "POLITICAL_EVENT_DROP": "과거 비슷한 정치 사건 뒤 하락",
+    "POLITICAL_EVENT_RECOVERY": "과거 비슷한 정치 사건 뒤 회복",
+}
+
 COUNTER_CARDS: dict[str, str] = {
     "PRICED_IN": "이미 가격에 반영됨",
     "FALSE_BREAKOUT": "가짜 돌파 가능성",
@@ -58,7 +69,7 @@ COUNTER_CARDS: dict[str, str] = {
     "LOW_LIQUIDITY": "거래 부족·체결 위험",
 }
 
-CARDS: dict[str, str] = {**CHART_CARDS, **NEWS_CARDS, **COUNTER_CARDS}
+CARDS: dict[str, str] = {**CHART_CARDS, **NEWS_CARDS, **POLITICAL_CARDS, **COUNTER_CARDS}
 
 MAX_CARDS = 5
 MAX_COUNTERS = 3
@@ -89,4 +100,5 @@ def vocabulary_text() -> str:
     def block(title: str, cards: dict[str, str]) -> str:
         return f"[{title}] " + ", ".join(cards)
 
-    return "\n".join([block("차트", CHART_CARDS), block("뉴스·재무·사례", NEWS_CARDS), block("반박", COUNTER_CARDS)])
+    return "\n".join([block("차트", CHART_CARDS), block("뉴스·재무·사례", NEWS_CARDS), block("정치", POLITICAL_CARDS),
+                      block("반박", COUNTER_CARDS)])
