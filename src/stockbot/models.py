@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date as _date
 from datetime import datetime as _dt
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, Float, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -286,6 +286,35 @@ class EquitySnapshot(Base):
     equity: Mapped[float] = mapped_column(Float)
     cash: Mapped[float] = mapped_column(Float)
     spy_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class EmergencyCandidateRow(Base):
+    """C54: one news story x one holding that could open an emergency debate; graded afterwards against the
+    stock's real move in the first session that closes after the news. Times are naive UTC."""
+    __tablename__ = "emergency_candidates"
+    __table_args__ = (UniqueConstraint("cluster_id", "ticker"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    cluster_id: Mapped[int] = mapped_column(Integer, index=True)
+    ticker: Mapped[str] = mapped_column(String)
+    news_at: Mapped[_dt] = mapped_column(DateTime)
+    first_at: Mapped[_dt] = mapped_column(DateTime, index=True)
+    headline: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    severity: Mapped[int] = mapped_column(Integer, default=0)
+    named: Mapped[bool] = mapped_column(Boolean, default=False)
+    verification: Mapped[str] = mapped_column(String, default="confirmed")
+    priority: Mapped[float] = mapped_column(Float, default=0.0)
+    eligible: Mapped[bool] = mapped_column(Boolean, default=False)
+    debate_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    debated_at: Mapped[_dt | None] = mapped_column(DateTime, nullable=True)
+    kst_day: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    action: Mapped[str | None] = mapped_column(String, nullable=True)
+    graded: Mapped[bool] = mapped_column(Boolean, default=False)
+    session: Mapped[_date | None] = mapped_column(Date, nullable=True)
+    move: Mapped[float | None] = mapped_column(Float, nullable=True)
+    typical: Mapped[float | None] = mapped_column(Float, nullable=True)
+    urgent: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    effect: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class FundamentalsCache(Base):
