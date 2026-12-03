@@ -1,4 +1,4 @@
-import { useState } from "react";
+﻿import { useState } from "react";
 import { useParams } from "react-router-dom";
 import { api, type CardDebate, type CardOpinion, type GraphEdge, type GraphNode } from "../api";
 import { ACTION_KO, SEAT_KO, useLoad } from "../components";
@@ -62,7 +62,7 @@ function Graph({ nodes, edges }: { nodes: GraphNode[]; edges: GraphEdge[] }) {
         {edges.filter((e) => e.kind !== "plays").map((e, i) => {
           const a = pos.get(e.src), b = pos.get(e.dst);
           if (!a || !b) return null;
-          return <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke={color(e)} strokeWidth={e.kind === "reply" ? 1.6 : 1.2}
+          return <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y} style={{ stroke: color(e) }} strokeWidth={e.kind === "reply" ? 1.6 : 1.2}
             strokeDasharray={e.kind === "carry" ? "3 3" : undefined} opacity={0.85}><title>{e.kind} {e.rel ?? ""} {e.card ?? ""}</title></line>;
         })}
         {nodes.map((n) => {
@@ -70,14 +70,14 @@ function Graph({ nodes, edges }: { nodes: GraphNode[]; edges: GraphEdge[] }) {
           if (n.kind === "seat") {
             return (
               <g key={n.id}>
-                <rect x={p.x - 40} y={p.y - 10} width={80} height={18} rx={9} fill={n.team === "chart" ? "var(--chart-soft)" : "var(--news-soft)"} />
+                <rect x={p.x - 40} y={p.y - 10} width={80} height={18} rx={9} style={{ fill: n.team === "chart" ? "var(--chart-soft)" : "var(--news-soft)" }} />
                 <text x={p.x} y={p.y + 3} textAnchor="middle">{SEAT_KO[n.seat] ?? n.seat} {n.action}</text>
               </g>
             );
           }
           return (
             <g key={n.id}>
-              <circle cx={p.x - 34} cy={p.y} r={3 + (n.power ?? 1)} fill={n.sign === "+" ? "var(--up)" : "var(--down)"} />
+              <circle cx={p.x - 34} cy={p.y} r={3 + (n.power ?? 1)} style={{ fill: n.sign === "+" ? "var(--up)" : "var(--down)" }} />
               <text x={p.x - 26} y={p.y + 3}>{(n.card ?? "").slice(0, 13)}</text>
             </g>
           );
